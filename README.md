@@ -238,6 +238,121 @@ python3 scripts/python-lambda-zip/build_lambda_zip.py build \
 python3 -m unittest discover -s scripts/python-lambda-zip
 ```
 
+### Deploying a lambda-api function
+
+`.github/workflows/lambda-api-deploy.yml` is a reusable workflow that puts a zip
+built by `python-lambda-zip.yml` live on the functions of the `lambda-api`
+Terraform module in `platform-modules`. Terraform creates each function and its
+aliases from a bootstrap key and ignores the code and the alias versions after
+that; this workflow is the only thing that publishes a version or moves an alias.
+
+What one run does, bound to the caller's GitHub Environment, with one run per
+environment at a time (`concurrency: lambda-api-deploy-<environment>`, queued,
+never cancelled):
+
+1. Checks `deploy-targets` is a JSON object of function name to a list of alias
+   names, and reads every alias's current version. A missing function or alias,
+   or a role that cannot read one, fails here, before anything changes.
+2. For each function, waits for any update in flight (`function-updated-v2`),
+   calls `UpdateFunctionCode` with the bucket, key and object version and
+   `--publish`, waits for `$LATEST` to settle and for the new version to be
+   `Active`, then reads the published version's `CodeSha256`. When
+   `source-code-hash` is given and does not match, the job fails and no alias
+   moves.
+3. Only once every function has published, moves each alias to its function's
+   new version with `UpdateAlias`, clearing any weighted routing on it. The first
+   alias that fails stops the job; the error names the aliases already moved and
+   those that were not.
+4. With `smoke-url` set, requests `smoke-url` + `smoke-path` until it answers 2xx,
+   `smoke-attempts` times five seconds apart. A failure here fails the job, but
+   the aliases have already moved.
+5. Writes a job summary, on failure too: every alias with its version before and
+   after, whether it moved, and an `aws lambda update-alias` rollback command for
+   each alias that did.
+
+Publishing happens even when the key is unchanged. A re-deploy after a
+configuration change on `$LATEST` (an environment variable, memory, a layer)
+still gets a new version, because `PublishVersion` compares the code and the
+configuration against the last published version. When neither has changed,
+Lambda returns the existing latest version and the aliases stay where they are.
+
+Inputs:
+
+| Input | Default | |
+| --- | --- | --- |
+| `environment` | required | GitHub Environment the job binds to, and the concurrency key |
+| `s3-bucket` | required | `python-lambda-zip.yml`'s `s3-bucket` |
+| `s3-key` | required | `python-lambda-zip.yml`'s `s3-key` |
+| `s3-object-version` | empty | `python-lambda-zip.yml`'s `s3-object-version`; empty deploys the current object |
+| `source-code-hash` | empty | `python-lambda-zip.yml`'s `source-code-hash`; when set, each published `CodeSha256` must equal it |
+| `deploy-targets` | required | JSON object of function name to alias list, the module's `deploy_targets` output, for example `{"app-production-api": ["live"]}` |
+| `aws-region` | `us-west-2` | region of the functions and the bucket |
+| `role-to-assume` / `role-arn-variable` | empty / `AWS_DEPLOY_ROLE_ARN` | literal role ARN, else the environment variable |
+| `smoke-url` | empty | base URL checked after the aliases move; empty skips the check |
+| `smoke-path` | `/health` | appended to `smoke-url` |
+| `smoke-attempts` | `6` | tries, five seconds apart |
+| `runner` | `ubuntu-24.04` | |
+
+Outputs:
+
+| Output | |
+| --- | --- |
+| `published-versions` | JSON object of function name to the version this run published |
+| `alias-moves` | JSON list of `{function, alias, from, to}` for every alias this run moved |
+
+A caller, chained after the zip build:
+
+```yaml
+jobs:
+  zip:
+    permissions:
+      contents: read
+      id-token: write
+    uses: WebbPulse/WebbPulse-Artifacts/.github/workflows/python-lambda-zip.yml@main
+    with:
+      environment: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
+      artifact-name: standupless-workspaces
+      source-paths: |
+        backend/app
+        backend/run.sh
+      handler: run.sh
+      import-target: app.domains.workspaces.entrypoint
+
+  deploy:
+    needs: zip
+    permissions:
+      contents: read
+      id-token: write
+    uses: WebbPulse/WebbPulse-Artifacts/.github/workflows/lambda-api-deploy.yml@main
+    with:
+      environment: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
+      s3-bucket: ${{ needs.zip.outputs.s3-bucket }}
+      s3-key: ${{ needs.zip.outputs.s3-key }}
+      s3-object-version: ${{ needs.zip.outputs.s3-object-version }}
+      source-code-hash: ${{ needs.zip.outputs.source-code-hash }}
+      deploy-targets: ${{ vars.LAMBDA_DEPLOY_TARGETS }}
+      smoke-url: ${{ vars.API_URL }}
+      smoke-path: /health
+```
+
+`LAMBDA_DEPLOY_TARGETS` holds `terraform output -json deploy_targets` for that
+environment, set on the GitHub Environment like the other deploy variables.
+
+The deploy role needs, for every function in `deploy-targets`:
+
+| Action | Resource |
+| --- | --- |
+| `lambda:UpdateFunctionCode`, `lambda:PublishVersion`, `lambda:GetFunction`, `lambda:GetFunctionConfiguration` | `arn:aws:lambda:<region>:<account>:function:<function_name>` and `...:function:<function_name>:*` (the published version is read by qualifier) |
+| `lambda:UpdateAlias`, `lambda:GetAlias` | `arn:aws:lambda:<region>:<account>:function:<function_name>:<alias>` |
+| `s3:GetObject` | `arn:aws:s3:::<bucket>/<key-prefix>/<artifact-name>/*` |
+| `s3:GetObjectVersion` | the same, when `s3-object-version` is passed |
+| `kms:Decrypt` | the bucket's key, on an SSE-KMS bucket |
+
+Lambda fetches the zip with the caller's credentials, not as a service, which is
+why the S3 grants belong on the deploy role. The module's `deploy_policy_json`
+output renders these statements for its functions; attach it rather than writing
+them by hand.
+
 ### Granting a consumer account access
 
 1. Apply this root first. A consumer that applies first reads an empty remote
@@ -420,7 +535,8 @@ so, which keeps them out of forked pull request runs.
 .
 ├── .github/workflows/
 │   ├── python-lambda-base.yml   builds and pushes the shared base image
-│   └── python-lambda-zip.yml    reusable: builds and uploads a Python Lambda zip
+│   ├── python-lambda-zip.yml    reusable: builds and uploads a Python Lambda zip
+│   └── lambda-api-deploy.yml    reusable: publishes the zip and moves the lambda-api aliases
 ├── images/
 │   └── python-lambda-base/
 │       ├── Dockerfile           Python 3.13 plus the Lambda Web Adapter, both pinned by digest

@@ -1,0 +1,351 @@
+name: Lambda API Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "GitHub Environment the job binds to. The role variable is read from it, and deploys to one environment run one at a time."
+        type: string
+        required: true
+      s3-bucket:
+        description: "Bucket holding the zip, python-lambda-zip.yml's s3-bucket output."
+        type: string
+        required: true
+      s3-key:
+        description: "Key of the zip, python-lambda-zip.yml's s3-key output."
+        type: string
+        required: true
+      s3-object-version:
+        description: "Version id of the object. Empty deploys the current object at the key."
+        type: string
+        required: false
+        default: ""
+      source-code-hash:
+        description: "Base64 sha256 of the zip. When set, every published version's CodeSha256 must equal it, or no alias moves."
+        type: string
+        required: false
+        default: ""
+      deploy-targets:
+        description: >-
+          JSON object mapping each function name to the list of aliases that move to its new
+          version, the lambda-api module's deploy_targets output, for example
+          {"app-production-api": ["live"], "app-production-worker": ["live"]}.
+        type: string
+        required: true
+      aws-region:
+        description: "AWS region of the functions and the bucket."
+        type: string
+        required: false
+        default: "us-west-2"
+      role-to-assume:
+        description: "IAM role ARN assumed through GitHub OIDC. Empty reads the variable named by role-arn-variable."
+        type: string
+        required: false
+        default: ""
+      role-arn-variable:
+        description: "Environment variable holding the role ARN."
+        type: string
+        required: false
+        default: "AWS_DEPLOY_ROLE_ARN"
+      smoke-url:
+        description: "Base URL checked after the aliases move, for example the API's execute-api URL. Empty skips the check."
+        type: string
+        required: false
+        default: ""
+      smoke-path:
+        description: "Path appended to smoke-url. The check passes on any 2xx answer."
+        type: string
+        required: false
+        default: "/health"
+      smoke-attempts:
+        description: "How many times the smoke check is tried, five seconds apart, before the job fails."
+        type: number
+        required: false
+        default: 6
+      runner:
+        description: "Runner label."
+        type: string
+        required: false
+        default: "ubuntu-24.04"
+    outputs:
+      published-versions:
+        description: "JSON object mapping each function name to the version this run published."
+        value: ${{ jobs.deploy.outputs.published-versions }}
+      alias-moves:
+        description: "JSON list of {function, alias, from, to} for every alias this run moved."
+        value: ${{ jobs.deploy.outputs.alias-moves }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ${{ inputs.runner }}
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: lambda-api-deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      published-versions: ${{ steps.publish.outputs.published-versions }}
+      alias-moves: ${{ steps.aliases.outputs.alias-moves }}
+    env:
+      AWS_REGION_INPUT: ${{ inputs.aws-region }}
+    steps:
+      - name: Resolve and validate the inputs
+        id: values
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          BUCKET: ${{ inputs.s3-bucket }}
+          KEY: ${{ inputs.s3-key }}
+          DEPLOY_TARGETS: ${{ inputs.deploy-targets }}
+          SMOKE_URL: ${{ inputs.smoke-url }}
+          ROLE_INPUT: ${{ inputs.role-to-assume }}
+          ROLE_VARIABLE: ${{ inputs.role-arn-variable }}
+          ROLE_FROM_VARIABLE: ${{ vars[inputs.role-arn-variable] }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          mkdir -p "$STATE_DIR"
+
+          if [ -z "$BUCKET" ] || [ -z "$KEY" ]; then
+            echo "::error::s3-bucket and s3-key are both required."
+            exit 1
+          fi
+
+          if ! printf '%s' "$DEPLOY_TARGETS" | jq -e '
+              type == "object"
+              and length > 0
+              and all(to_entries[];
+                (.key | test("^[A-Za-z0-9_-]{1,64}$"))
+                and (.value | (type == "string") or (type == "array" and length > 0 and all(.[]; type == "string"))))
+            ' > /dev/null 2>&1; then
+            echo "::error::deploy-targets must be a non-empty JSON object mapping each function name to a non-empty list of alias names."
+            exit 1
+          fi
+          printf '%s' "$DEPLOY_TARGETS" \
+            | jq -c 'with_entries(.value |= (if type == "string" then [.] else . end | unique))' \
+            > "$STATE_DIR/targets.json"
+          BAD_ALIAS=$(jq -r '[.[][] | select(test("^(?!^[0-9]+$)[A-Za-z0-9_-]{1,128}$") | not)] | first // ""' "$STATE_DIR/targets.json")
+          if [ -n "$BAD_ALIAS" ]; then
+            echo "::error::'${BAD_ALIAS}' is not an alias name. An alias is 1 to 128 letters, digits, hyphens and underscores, and not a number."
+            exit 1
+          fi
+
+          if [ -n "$SMOKE_URL" ] && ! [[ "$SMOKE_URL" =~ ^https?:// ]]; then
+            echo "::error::smoke-url must start with http:// or https://."
+            exit 1
+          fi
+
+          ROLE="${ROLE_INPUT:-$ROLE_FROM_VARIABLE}"
+          if [ -z "$ROLE" ]; then
+            echo "::error::role-to-assume is empty and vars.${ROLE_VARIABLE} is not set on the ${ENVIRONMENT} environment."
+            exit 1
+          fi
+          echo "role=${ROLE}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c
+        with:
+          role-to-assume: ${{ steps.values.outputs.role }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Read the current alias versions
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          : > "$STATE_DIR/plan.jsonl"
+          while IFS=$'\t' read -r FUNCTION ALIAS; do
+            if ! FROM=$(aws lambda get-alias \
+                --region "$AWS_REGION_INPUT" \
+                --function-name "$FUNCTION" \
+                --name "$ALIAS" \
+                --query FunctionVersion \
+                --output text); then
+              echo "::error::Could not read alias ${ALIAS} of ${FUNCTION}. Nothing has been published or moved."
+              exit 1
+            fi
+            jq -cn --arg function "$FUNCTION" --arg alias "$ALIAS" --arg from "$FROM" \
+              '{function: $function, alias: $alias, from: $from}' >> "$STATE_DIR/plan.jsonl"
+            echo "${FUNCTION}:${ALIAS} is on version ${FROM}."
+          done < <(jq -r 'to_entries[] | .key as $f | .value[] | [$f, .] | @tsv' "$STATE_DIR/targets.json")
+
+      - name: Publish a version of each function
+        id: publish
+        env:
+          BUCKET: ${{ inputs.s3-bucket }}
+          KEY: ${{ inputs.s3-key }}
+          OBJECT_VERSION: ${{ inputs.s3-object-version }}
+          SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          echo '{}' > "$STATE_DIR/published.json"
+          OBJECT_VERSION_ARGS=()
+          if [ -n "$OBJECT_VERSION" ]; then
+            OBJECT_VERSION_ARGS=(--s3-object-version "$OBJECT_VERSION")
+          fi
+
+          while read -r FUNCTION; do
+            aws lambda wait function-updated-v2 --region "$AWS_REGION_INPUT" --function-name "$FUNCTION"
+
+            if ! VERSION=$(aws lambda update-function-code \
+                --region "$AWS_REGION_INPUT" \
+                --function-name "$FUNCTION" \
+                --s3-bucket "$BUCKET" \
+                --s3-key "$KEY" \
+                "${OBJECT_VERSION_ARGS[@]}" \
+                --publish \
+                --query Version \
+                --output text); then
+              echo "::error::UpdateFunctionCode failed on ${FUNCTION}. No alias has moved."
+              exit 1
+            fi
+            if ! [[ "$VERSION" =~ ^[0-9]+$ ]]; then
+              echo "::error::UpdateFunctionCode on ${FUNCTION} returned version '${VERSION}' rather than a published version. No alias has moved."
+              exit 1
+            fi
+
+            aws lambda wait function-updated-v2 --region "$AWS_REGION_INPUT" --function-name "$FUNCTION"
+            aws lambda wait published-version-active --region "$AWS_REGION_INPUT" --function-name "$FUNCTION" --qualifier "$VERSION"
+
+            CODE_SHA=$(aws lambda get-function-configuration \
+              --region "$AWS_REGION_INPUT" \
+              --function-name "$FUNCTION" \
+              --qualifier "$VERSION" \
+              --query CodeSha256 \
+              --output text)
+            if [ -n "$SOURCE_CODE_HASH" ] && [ "$CODE_SHA" != "$SOURCE_CODE_HASH" ]; then
+              echo "::error::${FUNCTION} version ${VERSION} has CodeSha256 ${CODE_SHA}, not the expected ${SOURCE_CODE_HASH}. No alias has moved."
+              exit 1
+            fi
+
+            jq --arg function "$FUNCTION" --arg version "$VERSION" --arg sha "$CODE_SHA" \
+              '.[$function] = {version: $version, code_sha256: $sha}' \
+              "$STATE_DIR/published.json" > "$STATE_DIR/published.next"
+            mv "$STATE_DIR/published.next" "$STATE_DIR/published.json"
+            echo "Published ${FUNCTION} version ${VERSION}, CodeSha256 ${CODE_SHA}."
+          done < <(jq -r 'keys[]' "$STATE_DIR/targets.json")
+
+          if [ -z "$SOURCE_CODE_HASH" ]; then
+            echo "::notice::source-code-hash was not given, so the published code was not checked against it."
+          fi
+          echo "published-versions=$(jq -c 'map_values(.version)' "$STATE_DIR/published.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Move the aliases
+        id: aliases
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          : > "$STATE_DIR/moved.jsonl"
+          FAILED=""
+          while read -r ENTRY; do
+            FUNCTION=$(jq -r '.function' <<< "$ENTRY")
+            ALIAS=$(jq -r '.alias' <<< "$ENTRY")
+            FROM=$(jq -r '.from' <<< "$ENTRY")
+            TO=$(jq -r --arg function "$FUNCTION" '.[$function].version' "$STATE_DIR/published.json")
+            if aws lambda update-alias \
+                --region "$AWS_REGION_INPUT" \
+                --function-name "$FUNCTION" \
+                --name "$ALIAS" \
+                --function-version "$TO" \
+                --routing-config '{"AdditionalVersionWeights":{}}' \
+                --output json > /dev/null; then
+              jq -c --arg to "$TO" '. + {to: $to}' <<< "$ENTRY" >> "$STATE_DIR/moved.jsonl"
+              echo "Moved ${FUNCTION}:${ALIAS} from ${FROM} to ${TO}."
+            else
+              FAILED="${FUNCTION}:${ALIAS}"
+              break
+            fi
+          done < "$STATE_DIR/plan.jsonl"
+
+          echo "alias-moves=$(jq -cs '.' "$STATE_DIR/moved.jsonl")" >> "$GITHUB_OUTPUT"
+          if [ -n "$FAILED" ]; then
+            MOVED=$(jq -r '"\(.function):\(.alias)"' "$STATE_DIR/moved.jsonl" | paste -sd, -)
+            echo "::error::UpdateAlias failed on ${FAILED}. Already moved: ${MOVED:-none}. Not moved: ${FAILED} and every alias after it. The job summary has the rollback commands."
+            exit 1
+          fi
+
+      - name: Smoke check
+        if: inputs.smoke-url != ''
+        env:
+          SMOKE_URL: ${{ inputs.smoke-url }}
+          SMOKE_PATH: ${{ inputs.smoke-path }}
+          SMOKE_ATTEMPTS: ${{ inputs.smoke-attempts }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          URL="${SMOKE_URL%/}"
+          if [ -n "$SMOKE_PATH" ]; then
+            URL="${URL}/${SMOKE_PATH#/}"
+          fi
+          STATUS=""
+          for ATTEMPT in $(seq 1 "$SMOKE_ATTEMPTS"); do
+            STATUS=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 15 "$URL" || true)
+            if [[ "$STATUS" =~ ^2[0-9][0-9]$ ]]; then
+              echo "${URL} answered ${STATUS} on attempt ${ATTEMPT}."
+              echo "smoke=${URL} answered ${STATUS}" > "$STATE_DIR/smoke.txt"
+              exit 0
+            fi
+            echo "${URL} answered '${STATUS}' on attempt ${ATTEMPT} of ${SMOKE_ATTEMPTS}."
+            if [ "$ATTEMPT" -lt "$SMOKE_ATTEMPTS" ]; then
+              sleep 5
+            fi
+          done
+          echo "smoke=${URL} answered ${STATUS:-nothing}, FAILED" > "$STATE_DIR/smoke.txt"
+          echo "::error::The smoke check of ${URL} failed after ${SMOKE_ATTEMPTS} attempts. The aliases have already moved; the job summary has the rollback commands."
+          exit 1
+
+      - name: Summarise the deploy
+        if: always()
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          BUCKET: ${{ inputs.s3-bucket }}
+          KEY: ${{ inputs.s3-key }}
+          OBJECT_VERSION: ${{ inputs.s3-object-version }}
+          SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
+        run: |
+          set -uo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          mkdir -p "$STATE_DIR"
+          PLAN="$STATE_DIR/plan.jsonl"
+          MOVED="$STATE_DIR/moved.jsonl"
+          PUBLISHED="$STATE_DIR/published.json"
+          [ -f "$PLAN" ] || : > "$PLAN"
+          [ -f "$MOVED" ] || : > "$MOVED"
+          [ -f "$PUBLISHED" ] || echo '{}' > "$PUBLISHED"
+          {
+            echo "## Lambda deploy: ${ENVIRONMENT}"
+            echo
+            echo "Object: \`s3://${BUCKET}/${KEY}\`${OBJECT_VERSION:+ version \`${OBJECT_VERSION}\`}"
+            if [ -n "$SOURCE_CODE_HASH" ]; then
+              echo
+              echo "Expected CodeSha256: \`${SOURCE_CODE_HASH}\`"
+            fi
+            echo
+            echo "| Function | Alias | Before | After | Status |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r -s --slurpfile moved "$MOVED" --slurpfile published "$PUBLISHED" '
+              .[] as $p
+              | ([$moved[] | select(.function == $p.function and .alias == $p.alias)] | first) as $m
+              | ($published[0][$p.function].version // "") as $v
+              | "| `\($p.function)` | `\($p.alias)` | \($p.from) | \(if $m then $m.to elif $v != "" then "\($v) published" else "-" end) | \(if $m then "moved" else "**not moved**" end) |"
+            ' "$PLAN"
+            if [ -f "$STATE_DIR/smoke.txt" ]; then
+              echo
+              echo "Smoke check: $(sed 's/^smoke=//' "$STATE_DIR/smoke.txt")"
+            fi
+            if [ -s "$MOVED" ]; then
+              echo
+              echo "### Rollback"
+              echo
+              echo '```sh'
+              jq -r --arg region "$AWS_REGION_INPUT" '
+                "aws lambda update-alias --region \($region) --function-name \(.function) --name \(.alias) --function-version \(.from)"
+              ' "$MOVED"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
