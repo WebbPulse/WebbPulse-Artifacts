@@ -270,6 +270,13 @@ never cancelled):
    after, whether it moved, and an `aws lambda update-alias` rollback command for
    each alias that did.
 
+When `s3-key` is empty the job skips the deploy: it writes a skip line to the
+job summary, sets `skipped` to `true`, and succeeds without assuming the role or
+making any AWS call. `deploy-targets` is not checked on a skip. A zip job that
+skipped its upload, because `upload` is `false` or the Environment sets no
+`LAMBDA_ARTIFACT_BUCKET`, reports an empty `s3-key`, so this job can follow it
+with no `if:` on the caller. A set `s3-key` with an empty `s3-bucket` still fails.
+
 Publishing happens even when the key is unchanged. A re-deploy after a
 configuration change on `$LATEST` (an environment variable, memory, a layer)
 still gets a new version, because `PublishVersion` compares the code and the
@@ -281,8 +288,8 @@ Inputs:
 | Input | Default | |
 | --- | --- | --- |
 | `environment` | required | GitHub Environment the job binds to, and the concurrency key |
-| `s3-bucket` | required | `python-lambda-zip.yml`'s `s3-bucket` |
-| `s3-key` | required | `python-lambda-zip.yml`'s `s3-key` |
+| `s3-bucket` | required | `python-lambda-zip.yml`'s `s3-bucket`; may be empty only when `s3-key` is |
+| `s3-key` | required | `python-lambda-zip.yml`'s `s3-key`; empty skips the deploy and the job succeeds |
 | `s3-object-version` | empty | `python-lambda-zip.yml`'s `s3-object-version`; empty deploys the current object |
 | `source-code-hash` | empty | `python-lambda-zip.yml`'s `source-code-hash`; when set, each published `CodeSha256` must equal it |
 | `deploy-targets` | required | JSON object of function name to alias list, the module's `deploy_targets` output, for example `{"app-production-api": ["live"]}` |
@@ -299,6 +306,7 @@ Outputs:
 | --- | --- |
 | `published-versions` | JSON object of function name to the version this run published |
 | `alias-moves` | JSON list of `{function, alias, from, to}` for every alias this run moved |
+| `skipped` | `true` when `s3-key` was empty and nothing was deployed |
 
 A caller, chained after the zip build:
 

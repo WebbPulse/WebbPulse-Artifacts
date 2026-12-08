@@ -12,7 +12,7 @@ on:
         type: string
         required: true
       s3-key:
-        description: "Key of the zip, python-lambda-zip.yml's s3-key output."
+        description: "Key of the zip, python-lambda-zip.yml's s3-key output. Empty skips the deploy: the job succeeds with a summary line and makes no AWS call, so it can follow a zip job that skipped its upload."
         type: string
         required: true
       s3-object-version:
@@ -74,6 +74,9 @@ on:
       alias-moves:
         description: "JSON list of {function, alias, from, to} for every alias this run moved."
         value: ${{ jobs.deploy.outputs.alias-moves }}
+      skipped:
+        description: "true when s3-key was empty and nothing was deployed."
+        value: ${{ jobs.deploy.outputs.skipped }}
 
 permissions:
   contents: read
@@ -92,6 +95,7 @@ jobs:
     outputs:
       published-versions: ${{ steps.publish.outputs.published-versions }}
       alias-moves: ${{ steps.aliases.outputs.alias-moves }}
+      skipped: ${{ steps.values.outputs.skipped }}
     env:
       AWS_REGION_INPUT: ${{ inputs.aws-region }}
     steps:
@@ -111,8 +115,14 @@ jobs:
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
           mkdir -p "$STATE_DIR"
 
-          if [ -z "$BUCKET" ] || [ -z "$KEY" ]; then
-            echo "::error::s3-bucket and s3-key are both required."
+          if [ -z "$KEY" ]; then
+            echo "::notice::s3-key is empty, so the deploy to ${ENVIRONMENT} is skipped. Nothing was published and no alias moved."
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
+          if [ -z "$BUCKET" ]; then
+            echo "::error::s3-key is set, but s3-bucket is empty."
             exit 1
           fi
 
@@ -148,12 +158,14 @@ jobs:
           echo "role=${ROLE}" >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials via OIDC
+        if: steps.values.outputs.skipped != 'true'
         uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c
         with:
           role-to-assume: ${{ steps.values.outputs.role }}
           aws-region: ${{ inputs.aws-region }}
 
       - name: Read the current alias versions
+        if: steps.values.outputs.skipped != 'true'
         run: |
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
@@ -175,6 +187,7 @@ jobs:
 
       - name: Publish a version of each function
         id: publish
+        if: steps.values.outputs.skipped != 'true'
         env:
           BUCKET: ${{ inputs.s3-bucket }}
           KEY: ${{ inputs.s3-key }}
@@ -237,6 +250,7 @@ jobs:
 
       - name: Move the aliases
         id: aliases
+        if: steps.values.outputs.skipped != 'true'
         run: |
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
@@ -270,7 +284,7 @@ jobs:
           fi
 
       - name: Smoke check
-        if: inputs.smoke-url != ''
+        if: inputs.smoke-url != '' && steps.values.outputs.skipped != 'true'
         env:
           SMOKE_URL: ${{ inputs.smoke-url }}
           SMOKE_PATH: ${{ inputs.smoke-path }}
@@ -307,8 +321,17 @@ jobs:
           KEY: ${{ inputs.s3-key }}
           OBJECT_VERSION: ${{ inputs.s3-object-version }}
           SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
+          SKIPPED: ${{ steps.values.outputs.skipped }}
         run: |
           set -uo pipefail
+          if [ "$SKIPPED" = "true" ]; then
+            {
+              echo "## Lambda deploy: ${ENVIRONMENT}"
+              echo
+              echo "**Deploy skipped: s3-key is empty.** No zip was uploaded upstream, so nothing was published and no alias moved."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
           mkdir -p "$STATE_DIR"
           PLAN="$STATE_DIR/plan.jsonl"
