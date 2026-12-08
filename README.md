@@ -92,6 +92,152 @@ To publish a version of a shared package, tag the package repository
 job binds to that repository's `publish` GitHub Environment, which is what the
 publisher role's trust is scoped to.
 
+### Building a Python Lambda zip
+
+`.github/workflows/python-lambda-zip.yml` is a reusable workflow that packages a
+Python Lambda as a zip and uploads it to the environment's artifact bucket. It
+replaces the per-application Dockerfile and ECR image build for functions that
+move to the managed Python runtime. The packaging logic is
+`scripts/python-lambda-zip/build_lambda_zip.py`; the workflow checks out this
+repository at the exact commit it was called from (the `job_workflow_sha` claim
+of the job's OIDC token), so a caller pinned to a commit gets the matching script.
+
+What one run does, on an `ubuntu-24.04-arm` runner bound to the caller's
+GitHub Environment:
+
+1. Assumes the deploy role through OIDC and mints a CodeArtifact token, exactly
+   as the image builds do. Every package installs from the CodeArtifact `python`
+   repository, the one the apps' `deploy-backend.yml` workflows and
+   `[[tool.uv.index]]` entries use; `--require-hashes` holds the install to the
+   lockfile.
+2. Exports `uv.lock` to pinned requirements (or takes a `requirements.txt`
+   as is) and installs binary wheels only, for `aarch64-manylinux_2_28` and the
+   given Python version, into a flat package directory. A dependency with no
+   matching wheel fails the build. The platform is `manylinux_2_28` rather than
+   `manylinux2014` because some dependencies (Pillow 13, cbor2) publish aarch64
+   wheels only for glibc 2.28 and later. The `python3.13` Lambda runtime runs on
+   Amazon Linux 2023, glibc 2.34, so any `manylinux_2_28` wheel loads there.
+   Lower it only for an older runtime on Amazon Linux 2 (glibc 2.26).
+3. Copies each source path in under its basename, checks the handler is there
+   (a handler file such as `run.sh` must be a regular file with an execute bit;
+   a dotted handler's module must exist), checks `import-target`'s module is
+   there, and strips `__pycache__`, bytecode, `tests`/`test` directories below
+   the package root, any `exclude-patterns`, and `boto3`, `botocore` and
+   `s3transfer` unless the project declares `boto3` or `botocore` itself.
+4. Fails when the unzipped size passes `max-unzipped-mb` (200 by default),
+   naming the largest entries.
+5. Writes a deterministic zip: entries sorted, every timestamp 1980-01-01, modes
+   reduced to 0644 or 0755 (any execute bit in the checkout gives 0755, so a
+   committed `run.sh` stays executable in Lambda). The content hash is a sha256 over the sorted paths,
+   modes and file digests, so it is stable across runs and machines.
+6. Imports `import-target` under `python -X importtime`, fails if it cannot be
+   imported, and writes the slowest imports to the job summary. With no
+   `import-target` and a dotted handler, it imports the handler's module and
+   also fails if the attribute is not callable.
+7. Uploads to `<key-prefix>/<artifact-name>/<content-hash>.zip` with
+   `If-None-Match: *`, skipping the upload when the key already exists.
+
+The key is content-addressed, so a commit that changes nothing in the package
+reuses the existing object and Terraform sees no change.
+
+Inputs:
+
+| Input | Default | |
+| --- | --- | --- |
+| `environment` | required | GitHub Environment the job binds to |
+| `artifact-name` | required | key segment, for example `standupless-workspaces` |
+| `source-paths` | required | one per line, relative to the repository root; `backend/app` lands as `app/` |
+| `handler` | required | a file in the package, for example `run.sh` for the Lambda Web Adapter, which must be executable; or `module.attribute` |
+| `import-target` | empty | dotted module for the import check, for example `app.domains.public.entrypoint`; required with a file handler unless `import-check` is `false` |
+| `lockfile` | `backend/uv.lock` | a `uv.lock` with `pyproject.toml` beside it, or a requirements `.txt` |
+| `python-version` | `3.13` | |
+| `python-platform` | `aarch64-manylinux_2_28` | uv target platform; see step 2 for why 2_28 |
+| `runner` | `ubuntu-24.04-arm` | keep it on the target architecture, or the import smoke cannot load the wheels |
+| `uv-version` | `0.12.10` | |
+| `max-unzipped-mb` | `200` | |
+| `keep-aws-sdk` | `auto` | `auto`, `true` or `false` |
+| `upgrade-packages` | empty | one per line, re-resolved to the newest version first, as the image builds do for `webbpulse` |
+| `uv-export-args` | empty | one per line, for example `--extra=lambda` |
+| `exclude-patterns` | empty | fnmatch patterns against package-relative paths |
+| `import-check` | `true` | |
+| `import-env` | empty | `KEY=VALUE` lines for the import smoke only |
+| `importtime-top` | `25` | |
+| `artifact-bucket` / `artifact-bucket-variable` | empty / `LAMBDA_ARTIFACT_BUCKET` | literal bucket, else the environment variable |
+| `key-prefix` | `lambda` | |
+| `role-to-assume` / `role-arn-variable` | empty / `AWS_DEPLOY_ROLE_ARN` | literal role ARN, else the environment variable |
+| `aws-region` | `us-west-2` | |
+| `codeartifact-domain` | `webbpulse` | empty installs from public PyPI |
+| `codeartifact-repository` | `python` | what every app's backend deploy uses |
+| `codeartifact-domain-owner` / `codeartifact-domain-owner-variable` | empty / `CODEARTIFACT_DOMAIN_OWNER` | |
+| `uv-index-name` | `codeartifact` | the `[[tool.uv.index]]` name `upgrade-packages` authenticates to |
+
+Outputs:
+
+| Output | |
+| --- | --- |
+| `s3-bucket` | bucket holding the zip |
+| `s3-key` | `<key-prefix>/<artifact-name>/<content-hash>.zip` |
+| `s3-object-version` | version id, empty on an unversioned bucket |
+| `content-hash` | hex sha256 of the package contents |
+| `source-code-hash` | base64 sha256 of the stored zip's bytes, for `source_code_hash` |
+| `unzipped-bytes` | unzipped size |
+| `uploaded` | `true` when this run uploaded, `false` when the key existed |
+
+A caller:
+
+```yaml
+jobs:
+  zip:
+    permissions:
+      contents: read
+      id-token: write
+    uses: WebbPulse/WebbPulse-Artifacts/.github/workflows/python-lambda-zip.yml@main
+    with:
+      environment: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
+      artifact-name: standupless-workspaces
+      source-paths: |
+        backend/app
+        backend/run.sh
+      handler: run.sh
+      import-target: app.domains.workspaces.entrypoint
+      lockfile: backend/uv.lock
+      upgrade-packages: webbpulse
+
+  apply:
+    needs: zip
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "bucket=${{ needs.zip.outputs.s3-bucket }}"
+          echo "key=${{ needs.zip.outputs.s3-key }}"
+          echo "hash=${{ needs.zip.outputs.source-code-hash }}"
+```
+
+`backend/run.sh` is committed with mode 0755 (`git update-index --chmod=+x`)
+and execs the app behind the Lambda Web Adapter layer:
+
+```sh
+#!/bin/sh
+exec python -m app.domains.workspaces.entrypoint
+```
+
+The environment needs `AWS_DEPLOY_ROLE_ARN`, `CODEARTIFACT_DOMAIN_OWNER` and
+`LAMBDA_ARTIFACT_BUCKET`. The role needs the rendered CodeArtifact consumer
+statements, `s3:GetObject` and `s3:PutObject` on the artifact prefix, and
+`s3:ListBucket` on the bucket: without `ListBucket`, S3 answers a missing key
+with 403 rather than 404, and the workflow treats that as a failure.
+
+The packaging script runs locally too, with `UV_INDEX_URL` pointing at
+CodeArtifact:
+
+```
+python3 scripts/python-lambda-zip/build_lambda_zip.py build \
+  --lockfile backend/uv.lock --source backend/app \
+  --source backend/run.sh --handler run.sh \
+  --import-target app.domains.workspaces.entrypoint --out-dir /tmp/lambda-zip
+python3 -m unittest discover -s scripts/python-lambda-zip
+```
+
 ### Granting a consumer account access
 
 1. Apply this root first. A consumer that applies first reads an empty remote
@@ -273,11 +419,14 @@ so, which keeps them out of forked pull request runs.
 ```
 .
 ├── .github/workflows/
-│   └── python-lambda-base.yml   builds and pushes the shared base image
+│   ├── python-lambda-base.yml   builds and pushes the shared base image
+│   └── python-lambda-zip.yml    reusable: builds and uploads a Python Lambda zip
 ├── images/
 │   └── python-lambda-base/
 │       ├── Dockerfile           Python 3.13 plus the Lambda Web Adapter, both pinned by digest
 │       └── README.md            what the image carries, and why there is no builder image
+├── scripts/
+│   └── python-lambda-zip/       the packaging script the zip workflow runs, and its tests
 └── terraform/
     ├── versions.tf        required_version and providers; the runner writes the backend
     ├── providers.tf       the aws provider and its default tags, and awscc

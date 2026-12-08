@@ -1,0 +1,831 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import base64
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+AWS_SDK_DISTRIBUTIONS = ("boto3", "botocore", "s3transfer")
+TEST_DIRECTORY_NAMES = frozenset({"tests", "test"})
+ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+ZIP_COMPRESSLEVEL = 9
+MEBIBYTE = 1024 * 1024
+HANDLER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$")
+MODULE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+EXECUTE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+REQUIREMENT_NAME_PATTERN = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+IMPORTTIME_LINE = re.compile(r"^import time:\s+(\d+)\s+\|\s+(\d+)\s+\|(\s*)(\S+)\s*$")
+
+
+class BuildError(Exception):
+    """A build failure reported to the workflow as an annotation."""
+
+
+@dataclass(frozen=True)
+class BuildResult:
+    """What one build produced and where it left it."""
+
+    content_hash: str
+    zip_path: Path
+    zip_sha256_base64: str
+    unzipped_bytes: int
+    zipped_bytes: int
+    file_count: int
+    aws_sdk_kept: bool
+    stage_dir: Path
+
+    def outputs(self) -> dict[str, str]:
+        """Render the result as GitHub step outputs.
+
+        Returns:
+            The output names mapped to their string values.
+        """
+        return {
+            "content-hash": self.content_hash,
+            "zip-path": str(self.zip_path),
+            "zip-sha256-base64": self.zip_sha256_base64,
+            "unzipped-bytes": str(self.unzipped_bytes),
+            "zipped-bytes": str(self.zipped_bytes),
+            "file-count": str(self.file_count),
+            "aws-sdk-kept": "true" if self.aws_sdk_kept else "false",
+            "stage-dir": str(self.stage_dir),
+        }
+
+
+def normalize_name(name: str) -> str:
+    """Normalize a distribution name the way PEP 503 does.
+
+    Args:
+        name: A distribution or directory name.
+
+    Returns:
+        The lowercased name with runs of dashes, underscores and dots collapsed to one dash.
+    """
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def expand_lines(values: list[str]) -> list[str]:
+    """Split repeated, possibly multi-line argument values into trimmed non-empty items.
+
+    Args:
+        values: Raw argument values, each of which may hold several lines.
+
+    Returns:
+        Every non-blank line, stripped, in order.
+    """
+    return [line.strip() for value in values for line in value.splitlines() if line.strip()]
+
+
+def split_handler(handler: str) -> tuple[str, str]:
+    """Split a dotted handler into its module and attribute.
+
+    Args:
+        handler: A handler such as app.main.handler.
+
+    Returns:
+        The module path and the attribute name.
+
+    Raises:
+        BuildError: The handler is not a dotted module path ending in an attribute.
+    """
+    if not HANDLER_PATTERN.match(handler):
+        raise BuildError(f"handler {handler!r} must be a dotted module path ending in an attribute, like app.main.handler.")
+    module, _, attribute = handler.rpartition(".")
+    return module, attribute
+
+
+def is_file_handler(handler: str) -> bool:
+    """Tell a handler file such as run.sh from a module.attribute handler.
+
+    Args:
+        handler: The Lambda handler setting.
+
+    Returns:
+        True when the handler names a file in the package rather than a Python attribute.
+    """
+    return "/" in handler or not HANDLER_PATTERN.match(handler) or handler.endswith(".sh")
+
+
+def resolve_import_target(handler: str, import_target: str) -> tuple[str, str | None]:
+    """Decide what the import smoke imports.
+
+    Args:
+        handler: The Lambda handler setting.
+        import_target: A dotted module path, or empty to derive it from a module.attribute handler.
+
+    Returns:
+        The module to import, and the attribute that must be callable on it or None.
+
+    Raises:
+        BuildError: The import target is malformed, or it is empty and the handler is a file.
+    """
+    if import_target:
+        if not MODULE_PATTERN.match(import_target):
+            raise BuildError(f"import-target {import_target!r} must be a dotted module path, like app.domains.public.entrypoint.")
+        return import_target, None
+    if is_file_handler(handler):
+        raise BuildError(f"handler {handler!r} is a file, so import-target must name the module to import.")
+    return split_handler(handler)
+
+
+def lockfile_kind(lockfile: Path) -> str:
+    """Classify a lockfile.
+
+    Args:
+        lockfile: Path to a uv.lock or a requirements file.
+
+    Returns:
+        uv or requirements.
+
+    Raises:
+        BuildError: The file is neither.
+    """
+    if lockfile.name == "uv.lock":
+        return "uv"
+    if lockfile.suffix == ".txt":
+        return "requirements"
+    raise BuildError(f"{lockfile} is neither a uv.lock nor a requirements .txt file.")
+
+
+def declared_runtime_names(lockfile: Path) -> set[str]:
+    """Read the distribution names the project itself declares.
+
+    Args:
+        lockfile: Path to a uv.lock or a requirements file.
+
+    Returns:
+        Normalized names from the root package's requires-dist, or every requirement line.
+
+    Raises:
+        BuildError: A uv.lock has no root package.
+    """
+    if lockfile_kind(lockfile) == "requirements":
+        names = set()
+        for line in lockfile.read_text().splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "-")):
+                continue
+            match = REQUIREMENT_NAME_PATTERN.match(stripped)
+            if match:
+                names.add(normalize_name(match.group(1)))
+        return names
+
+    lock = tomllib.loads(lockfile.read_text())
+    roots = [
+        package
+        for package in lock.get("package", [])
+        if isinstance(package.get("source"), dict)
+        and "." in (package["source"].get("virtual"), package["source"].get("editable"))
+    ]
+    if not roots:
+        raise BuildError(f"{lockfile} has no root package with source '.', so its declared dependencies cannot be read.")
+    requires = roots[0].get("metadata", {}).get("requires-dist", [])
+    return {normalize_name(entry["name"]) for entry in requires}
+
+
+def resolve_keep_aws_sdk(mode: str, lockfile: Path) -> bool:
+    """Decide whether boto3, botocore and s3transfer stay in the package.
+
+    Args:
+        mode: auto, true or false.
+        lockfile: The project's lockfile, read when mode is auto.
+
+    Returns:
+        True to keep the AWS SDK.
+
+    Raises:
+        BuildError: The mode is not one of the three values.
+    """
+    if mode == "true":
+        return True
+    if mode == "false":
+        return False
+    if mode != "auto":
+        raise BuildError(f"keep-aws-sdk must be auto, true or false, not {mode!r}.")
+    declared = declared_runtime_names(lockfile)
+    return any(normalize_name(name) in declared for name in AWS_SDK_DISTRIBUTIONS)
+
+
+def run(command: list[str], cwd: Path | None = None) -> None:
+    """Run a command, echoing it first.
+
+    Args:
+        command: The argument vector.
+        cwd: Working directory, or the current one.
+
+    Raises:
+        BuildError: The command exited non-zero.
+    """
+    print("+ " + " ".join(command), flush=True)
+    completed = subprocess.run(command, cwd=cwd)
+    if completed.returncode != 0:
+        raise BuildError(f"{command[0]} exited with {completed.returncode}.")
+
+
+def export_requirements(lockfile: Path, work_dir: Path, upgrade_packages: list[str], export_args: list[str]) -> tuple[Path, bool]:
+    """Turn the lockfile into a pinned requirements file without touching the checkout.
+
+    Args:
+        lockfile: A uv.lock or a requirements file.
+        work_dir: Scratch directory the copies and the export are written to.
+        upgrade_packages: Packages re-resolved to their newest version first. uv.lock only.
+        export_args: Extra uv export arguments.
+
+    Returns:
+        The requirements file and whether it carries hashes.
+
+    Raises:
+        BuildError: The pyproject.toml is missing or uv fails.
+    """
+    if lockfile_kind(lockfile) == "requirements":
+        text = lockfile.read_text()
+        target = work_dir / "requirements.txt"
+        target.write_text(text)
+        return target, "--hash=" in text
+
+    project_dir = lockfile.parent
+    pyproject = project_dir / "pyproject.toml"
+    if not pyproject.is_file():
+        raise BuildError(f"{lockfile} has no pyproject.toml beside it.")
+
+    project_copy = work_dir / "project"
+    project_copy.mkdir()
+    shutil.copy2(pyproject, project_copy / "pyproject.toml")
+    shutil.copy2(lockfile, project_copy / "uv.lock")
+
+    if upgrade_packages:
+        command = ["uv", "lock", "--project", str(project_copy)]
+        for package in upgrade_packages:
+            command += ["--upgrade-package", package]
+        run(command)
+
+    target = work_dir / "requirements.txt"
+    run(
+        [
+            "uv",
+            "export",
+            "--project",
+            str(project_copy),
+            "--frozen",
+            "--no-dev",
+            "--no-emit-project",
+            "--no-header",
+            "--no-annotate",
+            "--format",
+            "requirements.txt",
+            "--output-file",
+            str(target),
+            *export_args,
+        ]
+    )
+    return target, True
+
+
+def install_dependencies(
+    requirements: Path,
+    has_hashes: bool,
+    target: Path,
+    python_version: str,
+    python_platform: str,
+    cwd: Path,
+) -> None:
+    """Install binary wheels for the target platform into a flat directory.
+
+    Args:
+        requirements: The pinned requirements file.
+        has_hashes: Whether to require hashes for every requirement.
+        target: Directory the packages land in.
+        python_version: Target interpreter version.
+        python_platform: uv target platform.
+        cwd: Working directory, kept away from any project configuration.
+
+    Raises:
+        BuildError: uv fails, including when a requirement has no matching wheel.
+    """
+    command = [
+        "uv",
+        "pip",
+        "install",
+        "--no-config",
+        "--target",
+        str(target),
+        "--python-version",
+        python_version,
+        "--python-platform",
+        python_platform,
+        "--only-binary",
+        ":all:",
+        "--no-deps",
+        "--link-mode",
+        "copy",
+        "--requirements",
+        str(requirements),
+    ]
+    if has_hashes:
+        command.append("--require-hashes")
+    run(command, cwd=cwd)
+
+
+def copy_sources(sources: list[Path], stage: Path) -> None:
+    """Copy each source path into the package root under its basename.
+
+    Args:
+        sources: Files or directories to copy.
+        stage: The package directory.
+
+    Raises:
+        BuildError: A source is missing or would overwrite an existing entry.
+    """
+    for source in sources:
+        if not source.exists():
+            raise BuildError(f"source path {source} does not exist.")
+        destination = stage / source.name
+        if destination.exists():
+            raise BuildError(f"source path {source} would overwrite {destination.name} already in the package.")
+        if source.is_dir():
+            shutil.copytree(source, destination, symlinks=False)
+        else:
+            shutil.copy2(source, destination)
+
+
+def aws_sdk_top_level(stage: Path) -> list[Path]:
+    """Find the AWS SDK packages and their dist-info directories at the package root.
+
+    Args:
+        stage: The package directory.
+
+    Returns:
+        The top-level entries belonging to boto3, botocore or s3transfer.
+    """
+    found = []
+    for entry in stage.iterdir():
+        name = entry.name
+        if entry.is_dir() and name.endswith(".dist-info"):
+            distribution = normalize_name(name[: -len(".dist-info")].rsplit("-", 1)[0])
+            if distribution in AWS_SDK_DISTRIBUTIONS:
+                found.append(entry)
+        elif normalize_name(name) in AWS_SDK_DISTRIBUTIONS:
+            found.append(entry)
+    return found
+
+
+def matches_any(relative: str, patterns: list[str]) -> bool:
+    """Test a package-relative path against fnmatch patterns.
+
+    Args:
+        relative: A POSIX path relative to the package root.
+        patterns: fnmatch patterns.
+
+    Returns:
+        True when any pattern matches.
+    """
+    return any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns)
+
+
+def strip_tree(stage: Path, keep_aws_sdk: bool, exclude_patterns: list[str]) -> list[str]:
+    """Remove test directories, bytecode, excluded paths and optionally the AWS SDK.
+
+    Args:
+        stage: The package directory.
+        keep_aws_sdk: Leave boto3, botocore and s3transfer in place.
+        exclude_patterns: Further fnmatch patterns to remove.
+
+    Returns:
+        The package-relative paths removed.
+    """
+    removed: list[str] = []
+
+    if not keep_aws_sdk:
+        for entry in aws_sdk_top_level(stage):
+            removed.append(entry.name)
+            remove_path(entry)
+
+    for directory, subdirectories, files in os.walk(stage, topdown=True):
+        current = Path(directory)
+        depth = len(current.relative_to(stage).parts)
+        kept = []
+        for name in sorted(subdirectories):
+            path = current / name
+            relative = path.relative_to(stage).as_posix()
+            if name == "__pycache__" or (depth >= 1 and name in TEST_DIRECTORY_NAMES) or matches_any(relative, exclude_patterns):
+                removed.append(relative)
+                remove_path(path)
+            else:
+                kept.append(name)
+        subdirectories[:] = kept
+        for name in files:
+            path = current / name
+            relative = path.relative_to(stage).as_posix()
+            if name.endswith((".pyc", ".pyo")) or matches_any(relative, exclude_patterns):
+                removed.append(relative)
+                path.unlink()
+
+    return removed
+
+
+def remove_path(path: Path) -> None:
+    """Delete a file, link or directory tree.
+
+    Args:
+        path: What to delete.
+    """
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def collect_files(stage: Path) -> list[tuple[str, Path]]:
+    """List every file in the package in sorted archive order.
+
+    Args:
+        stage: The package directory.
+
+    Returns:
+        Pairs of archive name and file path, sorted by archive name.
+
+    Raises:
+        BuildError: The package holds a symlink.
+    """
+    files = []
+    for directory, subdirectories, names in os.walk(stage):
+        subdirectories.sort()
+        for name in names:
+            path = Path(directory) / name
+            if path.is_symlink():
+                raise BuildError(f"{path.relative_to(stage)} is a symlink, which a Lambda zip cannot carry faithfully.")
+            files.append((path.relative_to(stage).as_posix(), path))
+    files.sort(key=lambda item: item[0])
+    return files
+
+
+def file_mode(path: Path) -> int:
+    """Reduce a file's permissions to 0755 or 0644.
+
+    Args:
+        path: The file.
+
+    Returns:
+        0o755 when any execute bit is set, otherwise 0o644.
+    """
+    return 0o755 if path.stat().st_mode & EXECUTE_BITS else 0o644
+
+
+def write_deterministic_zip(files: list[tuple[str, Path]], zip_path: Path) -> tuple[str, int]:
+    """Write a zip whose bytes depend only on file names, modes and contents.
+
+    Args:
+        files: Pairs of archive name and file path, already sorted.
+        zip_path: Where the zip is written.
+
+    Returns:
+        The hex content hash over names, modes and file digests, and the unzipped size in bytes.
+    """
+    tree = hashlib.sha256()
+    unzipped = 0
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=ZIP_COMPRESSLEVEL) as archive:
+        for arcname, path in files:
+            data = path.read_bytes()
+            mode = file_mode(path)
+            unzipped += len(data)
+            tree.update(f"{arcname}\0{mode:o}\0{hashlib.sha256(data).hexdigest()}\n".encode())
+            info = zipfile.ZipInfo(arcname, date_time=ZIP_EPOCH)
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | mode) << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=ZIP_COMPRESSLEVEL)
+    return tree.hexdigest(), unzipped
+
+
+def check_module_source(stage: Path, module: str) -> None:
+    """Confirm a module's source file is in the package.
+
+    Args:
+        stage: The package directory.
+        module: A dotted module path.
+
+    Raises:
+        BuildError: Neither module.py nor module/__init__.py exists.
+    """
+    parts = module.split(".")
+    candidates = [stage.joinpath(*parts).with_suffix(".py"), stage.joinpath(*parts, "__init__.py")]
+    if not any(candidate.is_file() for candidate in candidates):
+        raise BuildError(f"module {module} is not in the package; looked for {', '.join(str(c.relative_to(stage)) for c in candidates)}.")
+
+
+def check_handler(stage: Path, handler: str) -> None:
+    """Confirm the handler is in the package.
+
+    A handler file such as run.sh must be a regular executable file inside the package. A
+    module.attribute handler must have its module's source in the package.
+
+    Args:
+        stage: The package directory.
+        handler: The Lambda handler setting.
+
+    Raises:
+        BuildError: The handler file is missing, outside the package, a symlink or not executable,
+            or the handler module is missing.
+    """
+    if not handler:
+        raise BuildError("handler is empty.")
+    if not is_file_handler(handler):
+        check_module_source(stage, split_handler(handler)[0])
+        return
+    path = stage / handler
+    if stage.resolve() not in path.resolve().parents:
+        raise BuildError(f"handler file {handler} resolves outside the package.")
+    if path.is_symlink() or not path.is_file():
+        raise BuildError(f"handler file {handler} is not a regular file in the package. Add it to source-paths.")
+    if not path.stat().st_mode & EXECUTE_BITS:
+        raise BuildError(f"handler file {handler} is not executable. Commit it with mode 0755 (git update-index --chmod=+x).")
+
+
+def largest_top_level(stage: Path, count: int = 8) -> list[tuple[str, int]]:
+    """Rank the package's top-level entries by size.
+
+    Args:
+        stage: The package directory.
+        count: How many entries to return.
+
+    Returns:
+        Pairs of entry name and size in bytes, largest first.
+    """
+    sizes = []
+    for entry in stage.iterdir():
+        if entry.is_dir():
+            size = sum(path.stat().st_size for path in entry.rglob("*") if path.is_file())
+        else:
+            size = entry.stat().st_size
+        sizes.append((entry.name, size))
+    sizes.sort(key=lambda item: (-item[1], item[0]))
+    return sizes[:count]
+
+
+def build(args: argparse.Namespace) -> BuildResult:
+    """Install, copy, strip, size-check and zip one Lambda package.
+
+    Args:
+        args: Parsed build arguments.
+
+    Returns:
+        The build result.
+
+    Raises:
+        BuildError: Any step fails or the package passes the size limit.
+    """
+    lockfile = Path(args.lockfile).resolve()
+    if not lockfile.is_file():
+        raise BuildError(f"lockfile {lockfile} does not exist.")
+    sources = [Path(source).resolve() for source in expand_lines(args.source)]
+    if not sources:
+        raise BuildError("no source paths were given.")
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stage = out_dir / "package"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir()
+
+    keep_aws_sdk = resolve_keep_aws_sdk(args.keep_aws_sdk, lockfile)
+
+    with tempfile.TemporaryDirectory(prefix="lambda-zip-") as scratch:
+        work_dir = Path(scratch)
+        requirements, has_hashes = export_requirements(
+            lockfile, work_dir, expand_lines(args.upgrade_package), expand_lines(args.export_arg)
+        )
+        install_dependencies(requirements, has_hashes, stage, args.python_version, args.python_platform, work_dir)
+
+    copy_sources(sources, stage)
+    check_handler(stage, args.handler)
+    if args.import_target:
+        module, _ = resolve_import_target(args.handler, args.import_target)
+        check_module_source(stage, module)
+    removed = strip_tree(stage, keep_aws_sdk, expand_lines(args.exclude))
+
+    files = collect_files(stage)
+    if not files:
+        raise BuildError("the package is empty.")
+    zip_path = out_dir / "package.zip"
+    content_hash, unzipped = write_deterministic_zip(files, zip_path)
+
+    limit = int(args.max_unzipped_mb * MEBIBYTE)
+    if unzipped > limit:
+        detail = ", ".join(f"{name} {size / MEBIBYTE:.1f} MiB" for name, size in largest_top_level(stage))
+        raise BuildError(
+            f"the unzipped package is {unzipped / MEBIBYTE:.1f} MiB, over the {args.max_unzipped_mb} MiB limit. Largest entries: {detail}."
+        )
+
+    zip_bytes = zip_path.read_bytes()
+    result = BuildResult(
+        content_hash=content_hash,
+        zip_path=zip_path,
+        zip_sha256_base64=base64.b64encode(hashlib.sha256(zip_bytes).digest()).decode(),
+        unzipped_bytes=unzipped,
+        zipped_bytes=len(zip_bytes),
+        file_count=len(files),
+        aws_sdk_kept=keep_aws_sdk,
+        stage_dir=stage,
+    )
+    print(f"Stripped {len(removed)} paths. AWS SDK {'kept' if keep_aws_sdk else 'stripped'}.")
+    return result
+
+
+def write_outputs(outputs: dict[str, str]) -> None:
+    """Append outputs to $GITHUB_OUTPUT when it is set, and print them.
+
+    Args:
+        outputs: Output names mapped to values.
+    """
+    target = os.environ.get("GITHUB_OUTPUT")
+    if target:
+        with open(target, "a") as handle:
+            for key, value in outputs.items():
+                handle.write(f"{key}={value}\n")
+    print(json.dumps(outputs, indent=2))
+
+
+def parse_importtime(stderr: str) -> list[tuple[int, int, int, str]]:
+    """Parse python -X importtime output.
+
+    Args:
+        stderr: The interpreter's standard error.
+
+    Returns:
+        Tuples of cumulative microseconds, self microseconds, nesting depth and module name.
+    """
+    rows = []
+    for line in stderr.splitlines():
+        match = IMPORTTIME_LINE.match(line)
+        if match:
+            self_us, cumulative_us, indent, name = match.groups()
+            rows.append((int(cumulative_us), int(self_us), len(indent) // 2, name))
+    return rows
+
+
+def import_env(values: list[str]) -> dict[str, str]:
+    """Parse KEY=VALUE lines for the import smoke.
+
+    Args:
+        values: Raw argument values, each of which may hold several lines.
+
+    Returns:
+        The variables to set.
+
+    Raises:
+        BuildError: A line is not KEY=VALUE.
+    """
+    env = {}
+    for line in expand_lines(values):
+        key, separator, value = line.partition("=")
+        if not separator or not key.strip():
+            raise BuildError(f"import-env line {line!r} is not KEY=VALUE.")
+        env[key.strip()] = value
+    return env
+
+
+def importtime(args: argparse.Namespace) -> int:
+    """Import the target module under -X importtime and write the slowest imports to the job summary.
+
+    Args:
+        args: Parsed importtime arguments.
+
+    Returns:
+        The probe's exit code, zero when the module imported and, for a module.attribute
+        handler with no import target, the attribute is callable.
+
+    Raises:
+        BuildError: The handler, the import target or an import-env line is malformed.
+    """
+    module, attribute = resolve_import_target(args.handler, args.import_target)
+    stage = Path(args.stage_dir).resolve()
+    probe = f"import {module} as module\n"
+    if attribute is not None:
+        probe += (
+            "import sys\n"
+            f"target = getattr(module, {attribute!r}, None)\n"
+            "if target is None or not callable(target):\n"
+            f"    sys.exit('handler {args.handler} is missing or not callable')\n"
+        )
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("PYTHON", "VIRTUAL_ENV"))}
+    env.update(import_env(args.env))
+    env["PYTHONPATH"] = str(stage)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    completed = subprocess.run(
+        [args.python, "-X", "importtime", "-c", probe],
+        cwd=tempfile.gettempdir(),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    rows = parse_importtime(completed.stderr)
+    other_stderr = "\n".join(line for line in completed.stderr.splitlines() if not IMPORTTIME_LINE.match(line))
+    summary = render_summary(module, rows, args.top, completed.returncode, other_stderr)
+    print(summary)
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if target:
+        with open(target, "a") as handle:
+            handle.write(summary + "\n")
+    if completed.returncode != 0:
+        print(other_stderr, file=sys.stderr)
+        return completed.returncode
+    return 0
+
+
+def render_summary(module: str, rows: list[tuple[int, int, int, str]], top: int, returncode: int, other_stderr: str) -> str:
+    """Render the import timing as Markdown.
+
+    Args:
+        module: The dotted module the probe imported.
+        rows: Parsed importtime rows.
+        top: How many imports to list.
+        returncode: The probe's exit code.
+        other_stderr: Non-timing standard error, shown when the import failed.
+
+    Returns:
+        The Markdown section.
+    """
+    lines = [f"### Import time for `{module}`", ""]
+    if returncode != 0:
+        lines += ["Importing the module failed:", "", "```", other_stderr.strip()[-4000:], "```", ""]
+    target_row = next((row for row in rows if row[3] == module), None)
+    if target_row:
+        lines += [f"Cumulative import: **{target_row[0] / 1000:.1f} ms** across {len(rows)} modules.", ""]
+    lines += ["| Cumulative ms | Self ms | Depth | Module |", "| ---: | ---: | ---: | --- |"]
+    for cumulative_us, self_us, depth, name in sorted(rows, key=lambda row: (-row[0], row[3]))[:top]:
+        lines.append(f"| {cumulative_us / 1000:.1f} | {self_us / 1000:.1f} | {depth} | `{name}` |")
+    return "\n".join(lines)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """Parse the command line.
+
+    Args:
+        argv: Arguments after the program name.
+
+    Returns:
+        The parsed namespace, with command set to build or importtime.
+    """
+    parser = argparse.ArgumentParser(description="Build a deterministic Python Lambda zip.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    build_parser = commands.add_parser("build")
+    build_parser.add_argument("--lockfile", required=True)
+    build_parser.add_argument("--source", action="append", required=True)
+    build_parser.add_argument("--handler", required=True)
+    build_parser.add_argument("--import-target", default="")
+    build_parser.add_argument("--out-dir", required=True)
+    build_parser.add_argument("--python-version", default="3.13")
+    build_parser.add_argument("--python-platform", default="aarch64-manylinux_2_28")
+    build_parser.add_argument("--max-unzipped-mb", type=float, default=200)
+    build_parser.add_argument("--keep-aws-sdk", default="auto")
+    build_parser.add_argument("--upgrade-package", action="append", default=[])
+    build_parser.add_argument("--export-arg", action="append", default=[])
+    build_parser.add_argument("--exclude", action="append", default=[])
+
+    importtime_parser = commands.add_parser("importtime")
+    importtime_parser.add_argument("--stage-dir", required=True)
+    importtime_parser.add_argument("--handler", required=True)
+    importtime_parser.add_argument("--import-target", default="")
+    importtime_parser.add_argument("--python", default=sys.executable)
+    importtime_parser.add_argument("--top", type=int, default=25)
+    importtime_parser.add_argument("--env", action="append", default=[])
+
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    """Run the build or importtime command.
+
+    Args:
+        argv: Arguments after the program name.
+
+    Returns:
+        The process exit code.
+    """
+    args = parse_args(argv)
+    try:
+        if args.command == "build":
+            write_outputs(build(args).outputs())
+            return 0
+        return importtime(args)
+    except BuildError as error:
+        print(f"::error::{error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
