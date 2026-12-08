@@ -73,6 +73,99 @@ class HandlerTests(unittest.TestCase):
             subject.split_handler("app.main:handler")
 
 
+class ImportTargetTests(unittest.TestCase):
+    """is_file_handler and resolve_import_target."""
+    def test_tells_file_handlers_from_dotted_ones(self):
+        """It treats run.sh, paths and bare names as files and module.attr as Python."""
+        self.assertTrue(subject.is_file_handler("run.sh"))
+        self.assertTrue(subject.is_file_handler("bin/run"))
+        self.assertTrue(subject.is_file_handler("bootstrap"))
+        self.assertFalse(subject.is_file_handler("app.main.handler"))
+
+    def test_an_explicit_target_wins_with_no_callable_check(self):
+        """It imports the explicit target and checks no attribute."""
+        self.assertEqual(subject.resolve_import_target("run.sh", "app.domains.public.entrypoint"), ("app.domains.public.entrypoint", None))
+
+    def test_derives_the_target_from_a_dotted_handler(self):
+        """It falls back to the handler's module and attribute."""
+        self.assertEqual(subject.resolve_import_target("app.main.handler", ""), ("app.main", "handler"))
+
+    def test_requires_a_target_for_a_file_handler(self):
+        """It refuses a file handler with no import target."""
+        with self.assertRaises(subject.BuildError):
+            subject.resolve_import_target("run.sh", "")
+
+    def test_rejects_a_malformed_target(self):
+        """It refuses a target that is not a dotted module path."""
+        with self.assertRaises(subject.BuildError):
+            subject.resolve_import_target("run.sh", "python -m app")
+
+
+class CheckHandlerTests(unittest.TestCase):
+    """check_handler, and that a run.sh from the sources keeps 0755 in the zip."""
+    def stage_with_run_sh(self, scratch: str, mode: int) -> Path:
+        """Copy a source tree holding run.sh into a stage directory.
+
+        Args:
+            scratch: A temporary directory.
+            mode: The permission bits to give run.sh in the source tree.
+
+        Returns:
+            The stage directory.
+        """
+        source = Path(scratch) / "src"
+        make_tree(source, {"run.sh": b"#!/bin/sh\nexec python -m app.entrypoint\n", "app/__init__.py": b"", "app/entrypoint.py": b""})
+        (source / "run.sh").chmod(mode)
+        stage = Path(scratch) / "stage"
+        stage.mkdir()
+        subject.copy_sources([source / "run.sh", source / "app"], stage)
+        return stage
+
+    def test_run_sh_stays_0755_in_the_zip(self):
+        """It passes an executable run.sh and writes it to the zip as 0755 with a fixed external_attr."""
+        with tempfile.TemporaryDirectory() as scratch:
+            stage = self.stage_with_run_sh(scratch, 0o755)
+            subject.check_handler(stage, "run.sh")
+            subject.check_module_source(stage, "app.entrypoint")
+            zip_path = Path(scratch) / "out.zip"
+            subject.write_deterministic_zip(subject.collect_files(stage), zip_path)
+            with zipfile.ZipFile(zip_path) as archive:
+                info = archive.getinfo("run.sh")
+                entrypoint = archive.getinfo("app/entrypoint.py")
+            self.assertEqual(info.external_attr, (stat.S_IFREG | 0o755) << 16)
+            self.assertEqual(entrypoint.external_attr, (stat.S_IFREG | 0o644) << 16)
+            self.assertEqual(info.create_system, 3)
+
+    def test_rejects_a_run_sh_that_is_not_executable(self):
+        """It fails the build when run.sh lacks the execute bit."""
+        with tempfile.TemporaryDirectory() as scratch:
+            stage = self.stage_with_run_sh(scratch, 0o644)
+            with self.assertRaisesRegex(subject.BuildError, "not executable"):
+                subject.check_handler(stage, "run.sh")
+
+    def test_rejects_a_missing_handler_file(self):
+        """It fails the build when the handler file is not in the package."""
+        with tempfile.TemporaryDirectory() as scratch:
+            stage = self.stage_with_run_sh(scratch, 0o755)
+            with self.assertRaisesRegex(subject.BuildError, "not a regular file"):
+                subject.check_handler(stage, "bin/start.sh")
+
+    def test_rejects_a_handler_outside_the_package(self):
+        """It fails the build when the handler path escapes the package."""
+        with tempfile.TemporaryDirectory() as scratch:
+            stage = self.stage_with_run_sh(scratch, 0o755)
+            with self.assertRaisesRegex(subject.BuildError, "outside the package"):
+                subject.check_handler(stage, "../src/run.sh")
+
+    def test_checks_the_module_of_a_dotted_handler(self):
+        """It fails the build when a dotted handler's module is missing."""
+        with tempfile.TemporaryDirectory() as scratch:
+            stage = self.stage_with_run_sh(scratch, 0o755)
+            subject.check_handler(stage, "app.entrypoint.handler")
+            with self.assertRaisesRegex(subject.BuildError, "app.nope"):
+                subject.check_handler(stage, "app.nope.handler")
+
+
 class ExpandLinesTests(unittest.TestCase):
     """expand_lines."""
 
@@ -226,7 +319,7 @@ class ImporttimeTests(unittest.TestCase):
         )
         rows = subject.parse_importtime(stderr)
         self.assertEqual([row[3] for row in rows], ["json.decoder", "json", "app.main"])
-        summary = subject.render_summary("app.main.handler", rows, 2, 0, "")
+        summary = subject.render_summary("app.main", rows, 2, 0, "")
         self.assertIn("**5.0 ms**", summary)
         self.assertIn("`app.main`", summary)
         self.assertNotIn("json.decoder", summary)
@@ -243,9 +336,23 @@ class ImporttimeTests(unittest.TestCase):
                 self.assertEqual(subject.importtime(args), 0)
             finally:
                 del os.environ["GITHUB_STEP_SUMMARY"]
-            self.assertIn("Handler module cumulative import", summary_path.read_text())
+            self.assertIn("Cumulative import", summary_path.read_text())
             missing = subject.parse_args(["importtime", "--stage-dir", str(stage), "--handler", "app.main.nope"])
             self.assertNotEqual(subject.importtime(missing), 0)
+
+    def test_imports_the_target_for_a_run_sh_handler(self):
+        """It imports the import target, not the handler, when the handler is a file."""
+        with tempfile.TemporaryDirectory() as scratch:
+            stage = Path(scratch)
+            make_tree(stage, {"app/__init__.py": b"", "app/entrypoint.py": b"import json\n"})
+            args = subject.parse_args(
+                ["importtime", "--stage-dir", str(stage), "--handler", "run.sh", "--import-target", "app.entrypoint"]
+            )
+            self.assertEqual(subject.importtime(args), 0)
+            broken = subject.parse_args(
+                ["importtime", "--stage-dir", str(stage), "--handler", "run.sh", "--import-target", "app.missing"]
+            )
+            self.assertNotEqual(subject.importtime(broken), 0)
 
 
 if __name__ == "__main__":

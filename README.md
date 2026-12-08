@@ -106,23 +106,34 @@ What one run does, on an `ubuntu-24.04-arm` runner bound to the caller's
 GitHub Environment:
 
 1. Assumes the deploy role through OIDC and mints a CodeArtifact token, exactly
-   as the image builds do. Every package installs from the CodeArtifact `shared`
-   repository; `--require-hashes` holds the install to the lockfile.
+   as the image builds do. Every package installs from the CodeArtifact `python`
+   repository, the one the apps' `deploy-backend.yml` workflows and
+   `[[tool.uv.index]]` entries use; `--require-hashes` holds the install to the
+   lockfile.
 2. Exports `uv.lock` to pinned requirements (or takes a `requirements.txt`
-   as is) and installs binary wheels only, for `aarch64-manylinux2014` and the
+   as is) and installs binary wheels only, for `aarch64-manylinux_2_28` and the
    given Python version, into a flat package directory. A dependency with no
-   matching wheel fails the build.
-3. Copies each source path in under its basename, checks the handler module is
+   matching wheel fails the build. The platform is `manylinux_2_28` rather than
+   `manylinux2014` because some dependencies (Pillow 13, cbor2) publish aarch64
+   wheels only for glibc 2.28 and later. The `python3.13` Lambda runtime runs on
+   Amazon Linux 2023, glibc 2.34, so any `manylinux_2_28` wheel loads there.
+   Lower it only for an older runtime on Amazon Linux 2 (glibc 2.26).
+3. Copies each source path in under its basename, checks the handler is there
+   (a handler file such as `run.sh` must be a regular file with an execute bit;
+   a dotted handler's module must exist), checks `import-target`'s module is
    there, and strips `__pycache__`, bytecode, `tests`/`test` directories below
    the package root, any `exclude-patterns`, and `boto3`, `botocore` and
    `s3transfer` unless the project declares `boto3` or `botocore` itself.
 4. Fails when the unzipped size passes `max-unzipped-mb` (200 by default),
    naming the largest entries.
 5. Writes a deterministic zip: entries sorted, every timestamp 1980-01-01, modes
-   reduced to 0644 or 0755. The content hash is a sha256 over the sorted paths,
+   reduced to 0644 or 0755 (any execute bit in the checkout gives 0755, so a
+   committed `run.sh` stays executable in Lambda). The content hash is a sha256 over the sorted paths,
    modes and file digests, so it is stable across runs and machines.
-6. Imports the handler under `python -X importtime`, fails if it cannot be
-   imported or is not callable, and writes the slowest imports to the job summary.
+6. Imports `import-target` under `python -X importtime`, fails if it cannot be
+   imported, and writes the slowest imports to the job summary. With no
+   `import-target` and a dotted handler, it imports the handler's module and
+   also fails if the attribute is not callable.
 7. Uploads to `<key-prefix>/<artifact-name>/<content-hash>.zip` with
    `If-None-Match: *`, skipping the upload when the key already exists.
 
@@ -136,10 +147,11 @@ Inputs:
 | `environment` | required | GitHub Environment the job binds to |
 | `artifact-name` | required | key segment, for example `standupless-workspaces` |
 | `source-paths` | required | one per line, relative to the repository root; `backend/app` lands as `app/` |
-| `handler` | required | `module.attribute`, for example `app.domains.workspaces.entrypoint.handler` |
+| `handler` | required | a file in the package, for example `run.sh` for the Lambda Web Adapter, which must be executable; or `module.attribute` |
+| `import-target` | empty | dotted module for the import check, for example `app.domains.public.entrypoint`; required with a file handler unless `import-check` is `false` |
 | `lockfile` | `backend/uv.lock` | a `uv.lock` with `pyproject.toml` beside it, or a requirements `.txt` |
 | `python-version` | `3.13` | |
-| `python-platform` | `aarch64-manylinux2014` | uv target platform |
+| `python-platform` | `aarch64-manylinux_2_28` | uv target platform; see step 2 for why 2_28 |
 | `runner` | `ubuntu-24.04-arm` | keep it on the target architecture, or the import smoke cannot load the wheels |
 | `uv-version` | `0.12.10` | |
 | `max-unzipped-mb` | `200` | |
@@ -155,7 +167,7 @@ Inputs:
 | `role-to-assume` / `role-arn-variable` | empty / `AWS_DEPLOY_ROLE_ARN` | literal role ARN, else the environment variable |
 | `aws-region` | `us-west-2` | |
 | `codeartifact-domain` | `webbpulse` | empty installs from public PyPI |
-| `codeartifact-repository` | `shared` | |
+| `codeartifact-repository` | `python` | what every app's backend deploy uses |
 | `codeartifact-domain-owner` / `codeartifact-domain-owner-variable` | empty / `CODEARTIFACT_DOMAIN_OWNER` | |
 | `uv-index-name` | `codeartifact` | the `[[tool.uv.index]]` name `upgrade-packages` authenticates to |
 
@@ -183,8 +195,11 @@ jobs:
     with:
       environment: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
       artifact-name: standupless-workspaces
-      source-paths: backend/app
-      handler: app.domains.workspaces.entrypoint.handler
+      source-paths: |
+        backend/app
+        backend/run.sh
+      handler: run.sh
+      import-target: app.domains.workspaces.entrypoint
       lockfile: backend/uv.lock
       upgrade-packages: webbpulse
 
@@ -196,6 +211,14 @@ jobs:
           echo "bucket=${{ needs.zip.outputs.s3-bucket }}"
           echo "key=${{ needs.zip.outputs.s3-key }}"
           echo "hash=${{ needs.zip.outputs.source-code-hash }}"
+```
+
+`backend/run.sh` is committed with mode 0755 (`git update-index --chmod=+x`)
+and execs the app behind the Lambda Web Adapter layer:
+
+```sh
+#!/bin/sh
+exec python -m app.domains.workspaces.entrypoint
 ```
 
 The environment needs `AWS_DEPLOY_ROLE_ARN`, `CODEARTIFACT_DOMAIN_OWNER` and
@@ -210,7 +233,8 @@ CodeArtifact:
 ```
 python3 scripts/python-lambda-zip/build_lambda_zip.py build \
   --lockfile backend/uv.lock --source backend/app \
-  --handler app.main.handler --out-dir /tmp/lambda-zip
+  --source backend/run.sh --handler run.sh \
+  --import-target app.domains.workspaces.entrypoint --out-dir /tmp/lambda-zip
 python3 -m unittest discover -s scripts/python-lambda-zip
 ```
 

@@ -24,6 +24,8 @@ ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 ZIP_COMPRESSLEVEL = 9
 MEBIBYTE = 1024 * 1024
 HANDLER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$")
+MODULE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+EXECUTE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 REQUIREMENT_NAME_PATTERN = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 IMPORTTIME_LINE = re.compile(r"^import time:\s+(\d+)\s+\|\s+(\d+)\s+\|(\s*)(\S+)\s*$")
 
@@ -103,6 +105,40 @@ def split_handler(handler: str) -> tuple[str, str]:
         raise BuildError(f"handler {handler!r} must be a dotted module path ending in an attribute, like app.main.handler.")
     module, _, attribute = handler.rpartition(".")
     return module, attribute
+
+
+def is_file_handler(handler: str) -> bool:
+    """Tell a handler file such as run.sh from a module.attribute handler.
+
+    Args:
+        handler: The Lambda handler setting.
+
+    Returns:
+        True when the handler names a file in the package rather than a Python attribute.
+    """
+    return "/" in handler or not HANDLER_PATTERN.match(handler) or handler.endswith(".sh")
+
+
+def resolve_import_target(handler: str, import_target: str) -> tuple[str, str | None]:
+    """Decide what the import smoke imports.
+
+    Args:
+        handler: The Lambda handler setting.
+        import_target: A dotted module path, or empty to derive it from a module.attribute handler.
+
+    Returns:
+        The module to import, and the attribute that must be callable on it or None.
+
+    Raises:
+        BuildError: The import target is malformed, or it is empty and the handler is a file.
+    """
+    if import_target:
+        if not MODULE_PATTERN.match(import_target):
+            raise BuildError(f"import-target {import_target!r} must be a dotted module path, like app.domains.public.entrypoint.")
+        return import_target, None
+    if is_file_handler(handler):
+        raise BuildError(f"handler {handler!r} is a file, so import-target must name the module to import.")
+    return split_handler(handler)
 
 
 def lockfile_kind(lockfile: Path) -> str:
@@ -445,8 +481,7 @@ def file_mode(path: Path) -> int:
     Returns:
         0o755 when any execute bit is set, otherwise 0o644.
     """
-    executable = path.stat().st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return 0o755 if executable else 0o644
+    return 0o755 if path.stat().st_mode & EXECUTE_BITS else 0o644
 
 
 def write_deterministic_zip(files: list[tuple[str, Path]], zip_path: Path) -> tuple[str, int]:
@@ -475,21 +510,48 @@ def write_deterministic_zip(files: list[tuple[str, Path]], zip_path: Path) -> tu
     return tree.hexdigest(), unzipped
 
 
-def check_handler_source(stage: Path, handler: str) -> None:
-    """Confirm the handler's module file is in the package.
+def check_module_source(stage: Path, module: str) -> None:
+    """Confirm a module's source file is in the package.
 
     Args:
         stage: The package directory.
-        handler: The dotted handler.
+        module: A dotted module path.
 
     Raises:
         BuildError: Neither module.py nor module/__init__.py exists.
     """
-    module, _ = split_handler(handler)
     parts = module.split(".")
     candidates = [stage.joinpath(*parts).with_suffix(".py"), stage.joinpath(*parts, "__init__.py")]
     if not any(candidate.is_file() for candidate in candidates):
-        raise BuildError(f"handler module {module} is not in the package; looked for {', '.join(str(c.relative_to(stage)) for c in candidates)}.")
+        raise BuildError(f"module {module} is not in the package; looked for {', '.join(str(c.relative_to(stage)) for c in candidates)}.")
+
+
+def check_handler(stage: Path, handler: str) -> None:
+    """Confirm the handler is in the package.
+
+    A handler file such as run.sh must be a regular executable file inside the package. A
+    module.attribute handler must have its module's source in the package.
+
+    Args:
+        stage: The package directory.
+        handler: The Lambda handler setting.
+
+    Raises:
+        BuildError: The handler file is missing, outside the package, a symlink or not executable,
+            or the handler module is missing.
+    """
+    if not handler:
+        raise BuildError("handler is empty.")
+    if not is_file_handler(handler):
+        check_module_source(stage, split_handler(handler)[0])
+        return
+    path = stage / handler
+    if stage.resolve() not in path.resolve().parents:
+        raise BuildError(f"handler file {handler} resolves outside the package.")
+    if path.is_symlink() or not path.is_file():
+        raise BuildError(f"handler file {handler} is not a regular file in the package. Add it to source-paths.")
+    if not path.stat().st_mode & EXECUTE_BITS:
+        raise BuildError(f"handler file {handler} is not executable. Commit it with mode 0755 (git update-index --chmod=+x).")
 
 
 def largest_top_level(stage: Path, count: int = 8) -> list[tuple[str, int]]:
@@ -548,7 +610,10 @@ def build(args: argparse.Namespace) -> BuildResult:
         install_dependencies(requirements, has_hashes, stage, args.python_version, args.python_platform, work_dir)
 
     copy_sources(sources, stage)
-    check_handler_source(stage, args.handler)
+    check_handler(stage, args.handler)
+    if args.import_target:
+        module, _ = resolve_import_target(args.handler, args.import_target)
+        check_module_source(stage, module)
     removed = strip_tree(stage, keep_aws_sdk, expand_lines(args.exclude))
 
     files = collect_files(stage)
@@ -633,26 +698,28 @@ def import_env(values: list[str]) -> dict[str, str]:
 
 
 def importtime(args: argparse.Namespace) -> int:
-    """Import the handler under -X importtime and write the slowest imports to the job summary.
+    """Import the target module under -X importtime and write the slowest imports to the job summary.
 
     Args:
         args: Parsed importtime arguments.
 
     Returns:
-        The probe's exit code, zero when the handler imported and is callable.
+        The probe's exit code, zero when the module imported and, for a module.attribute
+        handler with no import target, the attribute is callable.
 
     Raises:
-        BuildError: The handler or an import-env line is malformed.
+        BuildError: The handler, the import target or an import-env line is malformed.
     """
-    module, attribute = split_handler(args.handler)
+    module, attribute = resolve_import_target(args.handler, args.import_target)
     stage = Path(args.stage_dir).resolve()
-    probe = (
-        "import sys\n"
-        f"import {module} as module\n"
-        f"target = getattr(module, {attribute!r}, None)\n"
-        "if target is None or not callable(target):\n"
-        f"    sys.exit('handler {args.handler} is missing or not callable')\n"
-    )
+    probe = f"import {module} as module\n"
+    if attribute is not None:
+        probe += (
+            "import sys\n"
+            f"target = getattr(module, {attribute!r}, None)\n"
+            "if target is None or not callable(target):\n"
+            f"    sys.exit('handler {args.handler} is missing or not callable')\n"
+        )
     env = {key: value for key, value in os.environ.items() if not key.startswith(("PYTHON", "VIRTUAL_ENV"))}
     env.update(import_env(args.env))
     env["PYTHONPATH"] = str(stage)
@@ -666,7 +733,7 @@ def importtime(args: argparse.Namespace) -> int:
     )
     rows = parse_importtime(completed.stderr)
     other_stderr = "\n".join(line for line in completed.stderr.splitlines() if not IMPORTTIME_LINE.match(line))
-    summary = render_summary(args.handler, rows, args.top, completed.returncode, other_stderr)
+    summary = render_summary(module, rows, args.top, completed.returncode, other_stderr)
     print(summary)
     target = os.environ.get("GITHUB_STEP_SUMMARY")
     if target:
@@ -678,11 +745,11 @@ def importtime(args: argparse.Namespace) -> int:
     return 0
 
 
-def render_summary(handler: str, rows: list[tuple[int, int, int, str]], top: int, returncode: int, other_stderr: str) -> str:
+def render_summary(module: str, rows: list[tuple[int, int, int, str]], top: int, returncode: int, other_stderr: str) -> str:
     """Render the import timing as Markdown.
 
     Args:
-        handler: The dotted handler.
+        module: The dotted module the probe imported.
         rows: Parsed importtime rows.
         top: How many imports to list.
         returncode: The probe's exit code.
@@ -691,13 +758,12 @@ def render_summary(handler: str, rows: list[tuple[int, int, int, str]], top: int
     Returns:
         The Markdown section.
     """
-    module, _ = split_handler(handler)
-    lines = [f"### Import time for `{handler}`", ""]
+    lines = [f"### Import time for `{module}`", ""]
     if returncode != 0:
-        lines += ["Importing the handler failed:", "", "```", other_stderr.strip()[-4000:], "```", ""]
-    handler_row = next((row for row in rows if row[3] == module), None)
-    if handler_row:
-        lines += [f"Handler module cumulative import: **{handler_row[0] / 1000:.1f} ms** across {len(rows)} modules.", ""]
+        lines += ["Importing the module failed:", "", "```", other_stderr.strip()[-4000:], "```", ""]
+    target_row = next((row for row in rows if row[3] == module), None)
+    if target_row:
+        lines += [f"Cumulative import: **{target_row[0] / 1000:.1f} ms** across {len(rows)} modules.", ""]
     lines += ["| Cumulative ms | Self ms | Depth | Module |", "| ---: | ---: | ---: | --- |"]
     for cumulative_us, self_us, depth, name in sorted(rows, key=lambda row: (-row[0], row[3]))[:top]:
         lines.append(f"| {cumulative_us / 1000:.1f} | {self_us / 1000:.1f} | {depth} | `{name}` |")
@@ -720,9 +786,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     build_parser.add_argument("--lockfile", required=True)
     build_parser.add_argument("--source", action="append", required=True)
     build_parser.add_argument("--handler", required=True)
+    build_parser.add_argument("--import-target", default="")
     build_parser.add_argument("--out-dir", required=True)
     build_parser.add_argument("--python-version", default="3.13")
-    build_parser.add_argument("--python-platform", default="aarch64-manylinux2014")
+    build_parser.add_argument("--python-platform", default="aarch64-manylinux_2_28")
     build_parser.add_argument("--max-unzipped-mb", type=float, default=200)
     build_parser.add_argument("--keep-aws-sdk", default="auto")
     build_parser.add_argument("--upgrade-package", action="append", default=[])
@@ -732,6 +799,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     importtime_parser = commands.add_parser("importtime")
     importtime_parser.add_argument("--stage-dir", required=True)
     importtime_parser.add_argument("--handler", required=True)
+    importtime_parser.add_argument("--import-target", default="")
     importtime_parser.add_argument("--python", default=sys.executable)
     importtime_parser.add_argument("--top", type=int, default=25)
     importtime_parser.add_argument("--env", action="append", default=[])
@@ -751,7 +819,6 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     try:
         if args.command == "build":
-            split_handler(args.handler)
             write_outputs(build(args).outputs())
             return 0
         return importtime(args)

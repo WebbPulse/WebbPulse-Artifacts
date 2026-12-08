@@ -18,9 +18,14 @@ on:
         type: string
         required: true
       handler:
-        description: "Dotted handler, module then attribute, for example app.domains.workspaces.entrypoint.handler. Checked to exist and imported in the smoke."
+        description: "Lambda handler. Either a file in the package such as run.sh, which must be executable (mode 0755), for the Lambda Web Adapter pattern; or a dotted module.attribute handler, whose module must be in the package."
         type: string
         required: true
+      import-target:
+        description: "Dotted module imported under python -X importtime for the import check, for example app.domains.public.entrypoint. Required when handler is a file. When empty and handler is dotted, the handler's module is imported and the attribute must be callable."
+        type: string
+        required: false
+        default: ""
       lockfile:
         description: "Path to the uv.lock, with pyproject.toml beside it, or to a requirements .txt file."
         type: string
@@ -32,10 +37,10 @@ on:
         required: false
         default: "3.13"
       python-platform:
-        description: "uv target platform the wheels are selected for."
+        description: "uv target platform the wheels are selected for. manylinux_2_28 because some packages (Pillow 13, cbor2) ship aarch64 wheels only for glibc 2.28 and later; the python3.13 runtime is Amazon Linux 2023, glibc 2.34."
         type: string
         required: false
-        default: "aarch64-manylinux2014"
+        default: "aarch64-manylinux_2_28"
       runner:
         description: "Runner label. Keep it on the target architecture, or the import smoke cannot load the compiled wheels."
         type: string
@@ -75,7 +80,7 @@ on:
         required: false
         default: ""
       import-check:
-        description: "Import the handler under python -X importtime and fail when it cannot be imported."
+        description: "Import import-target under python -X importtime and fail when it cannot be imported."
         type: boolean
         required: false
         default: true
@@ -128,7 +133,7 @@ on:
         description: "CodeArtifact repository every package is installed from."
         type: string
         required: false
-        default: "shared"
+        default: "python"
       codeartifact-domain-owner:
         description: "Account id owning the domain. Empty reads the variable named by codeartifact-domain-owner-variable."
         type: string
@@ -194,6 +199,9 @@ jobs:
           ARTIFACT_NAME: ${{ inputs.artifact-name }}
           KEY_PREFIX: ${{ inputs.key-prefix }}
           KEEP_AWS_SDK: ${{ inputs.keep-aws-sdk }}
+          HANDLER: ${{ inputs.handler }}
+          IMPORT_TARGET: ${{ inputs.import-target }}
+          IMPORT_CHECK: ${{ inputs.import-check }}
           ROLE_INPUT: ${{ inputs.role-to-assume }}
           ROLE_VARIABLE: ${{ inputs.role-arn-variable }}
           ROLE_FROM_VARIABLE: ${{ vars[inputs.role-arn-variable] }}
@@ -219,6 +227,12 @@ jobs:
             auto|true|false) ;;
             *) echo "::error::keep-aws-sdk must be auto, true or false."; exit 1 ;;
           esac
+          if [ "$IMPORT_CHECK" = "true" ] && [ -z "$IMPORT_TARGET" ]; then
+            if [[ "$HANDLER" == */* || "$HANDLER" == *.sh ]] || ! [[ "$HANDLER" =~ ^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$ ]]; then
+              echo "::error::handler '${HANDLER}' is a file, so import-target must name the module to import, or set import-check to false."
+              exit 1
+            fi
+          fi
 
           ROLE="${ROLE_INPUT:-$ROLE_FROM_VARIABLE}"
           BUCKET="${BUCKET_INPUT:-$BUCKET_FROM_VARIABLE}"
@@ -341,6 +355,7 @@ jobs:
           LOCKFILE: ${{ inputs.lockfile }}
           SOURCE_PATHS: ${{ inputs.source-paths }}
           HANDLER: ${{ inputs.handler }}
+          IMPORT_TARGET: ${{ inputs.import-target }}
           PYTHON_VERSION: ${{ inputs.python-version }}
           PYTHON_PLATFORM: ${{ inputs.python-platform }}
           MAX_UNZIPPED_MB: ${{ inputs.max-unzipped-mb }}
@@ -353,6 +368,7 @@ jobs:
           "$PYTHON" .lambda-zip-tooling/scripts/python-lambda-zip/build_lambda_zip.py build \
             --lockfile "$LOCKFILE" \
             --handler "$HANDLER" \
+            --import-target "$IMPORT_TARGET" \
             --out-dir "$RUNNER_TEMP/lambda-zip" \
             --python-version "$PYTHON_VERSION" \
             --python-platform "$PYTHON_PLATFORM" \
@@ -363,11 +379,12 @@ jobs:
             "--export-arg=${UV_EXPORT_ARGS}" \
             "--exclude=${EXCLUDE_PATTERNS}"
 
-      - name: Import the handler under importtime
+      - name: Import the target under importtime
         if: inputs.import-check
         env:
           PYTHON: ${{ steps.python.outputs.python-path }}
           HANDLER: ${{ inputs.handler }}
+          IMPORT_TARGET: ${{ inputs.import-target }}
           STAGE_DIR: ${{ steps.build.outputs.stage-dir }}
           IMPORTTIME_TOP: ${{ inputs.importtime-top }}
           IMPORT_ENV: ${{ inputs.import-env }}
@@ -376,6 +393,7 @@ jobs:
           "$PYTHON" .lambda-zip-tooling/scripts/python-lambda-zip/build_lambda_zip.py importtime \
             --stage-dir "$STAGE_DIR" \
             --handler "$HANDLER" \
+            --import-target "$IMPORT_TARGET" \
             --python "$PYTHON" \
             --top "$IMPORTTIME_TOP" \
             "--env=${IMPORT_ENV}"
