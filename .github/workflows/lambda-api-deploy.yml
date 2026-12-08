@@ -29,9 +29,16 @@ on:
         description: >-
           JSON object mapping each function name to the list of aliases that move to its new
           version, the lambda-api module's deploy_targets output, for example
-          {"app-production-api": ["live"], "app-production-worker": ["live"]}.
+          {"app-production-api": ["live"], "app-production-worker": ["live"]}. Empty reads the
+          variable named by deploy-targets-variable.
         type: string
-        required: true
+        required: false
+        default: ""
+      deploy-targets-variable:
+        description: "Environment variable holding deploy-targets."
+        type: string
+        required: false
+        default: "LAMBDA_DEPLOY_TARGETS"
       aws-region:
         description: "AWS region of the functions and the bucket."
         type: string
@@ -48,7 +55,12 @@ on:
         required: false
         default: "AWS_DEPLOY_ROLE_ARN"
       smoke-url:
-        description: "Base URL checked after the aliases move, for example the API's execute-api URL. Empty skips the check."
+        description: "Base URL checked after the aliases move, for example the API's execute-api URL. Empty reads the variable named by smoke-url-variable; when that is empty or unset too, the check is skipped."
+        type: string
+        required: false
+        default: ""
+      smoke-url-variable:
+        description: "Environment variable holding smoke-url, for example API_URL. Empty reads no variable."
         type: string
         required: false
         default: ""
@@ -105,8 +117,11 @@ jobs:
           ENVIRONMENT: ${{ inputs.environment }}
           BUCKET: ${{ inputs.s3-bucket }}
           KEY: ${{ inputs.s3-key }}
-          DEPLOY_TARGETS: ${{ inputs.deploy-targets }}
-          SMOKE_URL: ${{ inputs.smoke-url }}
+          TARGETS_INPUT: ${{ inputs.deploy-targets }}
+          TARGETS_VARIABLE: ${{ inputs.deploy-targets-variable }}
+          TARGETS_FROM_VARIABLE: ${{ inputs.deploy-targets-variable != '' && vars[inputs.deploy-targets-variable] || '' }}
+          SMOKE_URL_INPUT: ${{ inputs.smoke-url }}
+          SMOKE_URL_FROM_VARIABLE: ${{ inputs.smoke-url-variable != '' && vars[inputs.smoke-url-variable] || '' }}
           ROLE_INPUT: ${{ inputs.role-to-assume }}
           ROLE_VARIABLE: ${{ inputs.role-arn-variable }}
           ROLE_FROM_VARIABLE: ${{ vars[inputs.role-arn-variable] }}
@@ -126,6 +141,12 @@ jobs:
             exit 1
           fi
 
+          DEPLOY_TARGETS="${TARGETS_INPUT:-$TARGETS_FROM_VARIABLE}"
+          SMOKE_URL="${SMOKE_URL_INPUT:-$SMOKE_URL_FROM_VARIABLE}"
+          if [ -z "$DEPLOY_TARGETS" ]; then
+            echo "::error::deploy-targets is empty and vars.${TARGETS_VARIABLE} is not set on the ${ENVIRONMENT} environment."
+            exit 1
+          fi
           if ! printf '%s' "$DEPLOY_TARGETS" | jq -e '
               type == "object"
               and length > 0
@@ -155,7 +176,10 @@ jobs:
             echo "::error::role-to-assume is empty and vars.${ROLE_VARIABLE} is not set on the ${ENVIRONMENT} environment."
             exit 1
           fi
-          echo "role=${ROLE}" >> "$GITHUB_OUTPUT"
+          {
+            echo "role=${ROLE}"
+            echo "smoke-url=${SMOKE_URL}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials via OIDC
         if: steps.values.outputs.skipped != 'true'
@@ -284,9 +308,9 @@ jobs:
           fi
 
       - name: Smoke check
-        if: inputs.smoke-url != '' && steps.values.outputs.skipped != 'true'
+        if: steps.values.outputs.smoke-url != '' && steps.values.outputs.skipped != 'true'
         env:
-          SMOKE_URL: ${{ inputs.smoke-url }}
+          SMOKE_URL: ${{ steps.values.outputs.smoke-url }}
           SMOKE_PATH: ${{ inputs.smoke-path }}
           SMOKE_ATTEMPTS: ${{ inputs.smoke-attempts }}
         run: |

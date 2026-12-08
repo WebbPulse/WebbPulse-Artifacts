@@ -292,10 +292,10 @@ Inputs:
 | `s3-key` | required | `python-lambda-zip.yml`'s `s3-key`; empty skips the deploy and the job succeeds |
 | `s3-object-version` | empty | `python-lambda-zip.yml`'s `s3-object-version`; empty deploys the current object |
 | `source-code-hash` | empty | `python-lambda-zip.yml`'s `source-code-hash`; when set, each published `CodeSha256` must equal it |
-| `deploy-targets` | required | JSON object of function name to alias list, the module's `deploy_targets` output, for example `{"app-production-api": ["live"]}` |
+| `deploy-targets` / `deploy-targets-variable` | empty / `LAMBDA_DEPLOY_TARGETS` | JSON object of function name to alias list, the module's `deploy_targets` output, for example `{"app-production-api": ["live"]}`; literal value, else the environment variable |
 | `aws-region` | `us-west-2` | region of the functions and the bucket |
 | `role-to-assume` / `role-arn-variable` | empty / `AWS_DEPLOY_ROLE_ARN` | literal role ARN, else the environment variable |
-| `smoke-url` | empty | base URL checked after the aliases move; empty skips the check |
+| `smoke-url` / `smoke-url-variable` | empty / empty | base URL checked after the aliases move; literal value, else the environment variable named, for example `API_URL`; both empty skips the check |
 | `smoke-path` | `/health` | appended to `smoke-url` |
 | `smoke-attempts` | `6` | tries, five seconds apart |
 | `runner` | `ubuntu-24.04` | |
@@ -338,13 +338,18 @@ jobs:
       s3-key: ${{ needs.zip.outputs.s3-key }}
       s3-object-version: ${{ needs.zip.outputs.s3-object-version }}
       source-code-hash: ${{ needs.zip.outputs.source-code-hash }}
-      deploy-targets: ${{ vars.LAMBDA_DEPLOY_TARGETS }}
-      smoke-url: ${{ vars.API_URL }}
+      smoke-url-variable: API_URL
       smoke-path: /health
 ```
 
 `LAMBDA_DEPLOY_TARGETS` holds `terraform output -json deploy_targets` for that
 environment, set on the GitHub Environment like the other deploy variables.
+Pass Environment variables by name (`deploy-targets-variable`,
+`smoke-url-variable`, `role-arn-variable`), never as `${{ vars.X }}` in `with:`:
+`with:` is evaluated in the calling job, which is bound to no Environment and so
+sees only repository and organization variables. The deploy job reads the named
+variables from inside the Environment. An explicit `deploy-targets`, `smoke-url`
+or `role-to-assume` wins over its variable.
 
 The deploy role needs, for every function in `deploy-targets`:
 
