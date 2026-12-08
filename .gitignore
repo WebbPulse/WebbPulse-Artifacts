@@ -19,3 +19,4 @@ credentials
 
 # .terraform.lock.hcl is deliberately NOT ignored. A root with no committed lock
 # file floats its provider versions on every run.
+__pycache__/

@@ -250,6 +250,176 @@ class StripTests(unittest.TestCase):
             self.assertIn("botocore/__init__.py", remaining)
 
 
+class InstallLeftoverTests(unittest.TestCase):
+    """remove_install_leftovers, and that it runs before the sources are copied."""
+
+    def test_removes_the_lock_and_script_launchers_but_keeps_metadata(self):
+        """It removes .lock and bin/ and keeps every dist-info file, RECORD included."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            make_tree(
+                root,
+                {
+                    ".lock": b"",
+                    "bin/fastapi": b"#!/runner/python\n",
+                    "fastapi/__init__.py": b"",
+                    "fastapi-1.0.dist-info/METADATA": b"",
+                    "fastapi-1.0.dist-info/RECORD": b"",
+                    "fastapi-1.0.dist-info/entry_points.txt": b"",
+                },
+            )
+            self.assertEqual(subject.remove_install_leftovers(root), [".lock", "bin"])
+            remaining = sorted(name for name, _ in subject.collect_files(root))
+            self.assertEqual(
+                remaining,
+                [
+                    "fastapi-1.0.dist-info/METADATA",
+                    "fastapi-1.0.dist-info/RECORD",
+                    "fastapi-1.0.dist-info/entry_points.txt",
+                    "fastapi/__init__.py",
+                ],
+            )
+
+    def test_keeps_an_importable_bin_package(self):
+        """It leaves a bin/ that holds __init__.py."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            make_tree(root, {"bin/__init__.py": b""})
+            self.assertEqual(subject.remove_install_leftovers(root), [])
+            self.assertTrue((root / "bin/__init__.py").is_file())
+
+    def test_a_source_named_bin_survives_the_build(self):
+        """It cleans the install before copy_sources, so a caller's bin/ source stays in the zip."""
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            project = base / "backend"
+            make_tree(
+                project,
+                {
+                    "pyproject.toml": b"[project]\nname = 'demo'\nversion = '0.1.0'\n",
+                    "requirements.txt": b"",
+                    "bin/start": b"#!/bin/sh\n",
+                    "app/__init__.py": b"",
+                    "app/main.py": b"def handler(event, context):\n    return event\n",
+                },
+            )
+
+            def fake_install(requirements, has_hashes, target, python_version, python_platform, cwd):
+                """Stand in for uv pip install --target.
+
+                Args:
+                    requirements: Unused.
+                    has_hashes: Unused.
+                    target: The package directory.
+                    python_version: Unused.
+                    python_platform: Unused.
+                    cwd: Unused.
+                """
+                make_tree(target, {".lock": b"", "bin/uvicorn": b"#!/runner/python\n", "uvicorn/__init__.py": b""})
+
+            original = subject.install_dependencies
+            subject.install_dependencies = fake_install
+            try:
+                args = subject.parse_args(
+                    [
+                        "build",
+                        "--lockfile", str(project / "requirements.txt"),
+                        "--source", f"{project / 'app'}\n{project / 'bin'}",
+                        "--handler", "app.main.handler",
+                        "--out-dir", str(base / "out"),
+                    ]
+                )
+                result = subject.build(args)
+            finally:
+                subject.install_dependencies = original
+            with zipfile.ZipFile(result.zip_path) as archive:
+                names = sorted(archive.namelist())
+            self.assertEqual(names, ["app/__init__.py", "app/main.py", "bin/start", "uvicorn/__init__.py"])
+
+
+class UploadPlanTests(unittest.TestCase):
+    """plan_upload and the upload-plan command."""
+
+    def plan(self, **overrides) -> "subject.UploadPlan":
+        """Call plan_upload with defaults for a bucket and role that are both set.
+
+        Args:
+            **overrides: plan_upload arguments to replace.
+
+        Returns:
+            The upload plan.
+        """
+        arguments = {
+            "upload": True,
+            "require_bucket": False,
+            "bucket": "artifacts",
+            "bucket_variable": "LAMBDA_ARTIFACT_BUCKET",
+            "environment": "staging",
+            "role": "arn:aws:iam::1:role/deploy",
+            "role_variable": "AWS_DEPLOY_ROLE_ARN",
+            "codeartifact_domain": "webbpulse",
+        }
+        arguments.update(overrides)
+        return subject.plan_upload(**arguments)
+
+    def test_uploads_when_a_bucket_is_set(self):
+        """It plans an upload to the bucket."""
+        plan = self.plan()
+        self.assertEqual(plan.outputs(), {"bucket": "artifacts", "skipped": "false", "reason": "", "needs-aws": "true"})
+
+    def test_skips_softly_when_no_bucket_is_set(self):
+        """It skips, empties the bucket and names the variable when neither input nor variable sets a bucket."""
+        plan = self.plan(bucket="")
+        self.assertTrue(plan.skipped)
+        self.assertEqual(plan.bucket, "")
+        self.assertIn("vars.LAMBDA_ARTIFACT_BUCKET", plan.reason)
+        self.assertIn("staging", plan.reason)
+
+    def test_require_bucket_keeps_the_hard_failure(self):
+        """It fails when require_bucket is set and no bucket is."""
+        with self.assertRaisesRegex(subject.BuildError, "LAMBDA_ARTIFACT_BUCKET"):
+            self.plan(bucket="", require_bucket=True)
+
+    def test_upload_false_skips_even_with_a_bucket(self):
+        """It skips and reports an empty bucket when upload is false."""
+        plan = self.plan(upload=False)
+        self.assertEqual(plan.outputs(), {"bucket": "", "skipped": "true", "reason": "upload is false", "needs-aws": "true"})
+
+    def test_a_skip_without_codeartifact_needs_no_role(self):
+        """It needs no AWS credentials, and so no role, for a skipped upload from public PyPI."""
+        plan = self.plan(bucket="", role="", codeartifact_domain="")
+        self.assertFalse(plan.needs_aws)
+
+    def test_a_skip_with_codeartifact_still_needs_a_role(self):
+        """It fails when CodeArtifact needs credentials and no role is set."""
+        with self.assertRaisesRegex(subject.BuildError, "AWS_DEPLOY_ROLE_ARN"):
+            self.plan(bucket="", role="")
+
+    def test_an_upload_needs_a_role(self):
+        """It fails when an upload is planned and no role is set."""
+        with self.assertRaisesRegex(subject.BuildError, "role-to-assume"):
+            self.plan(role="", codeartifact_domain="")
+
+    def test_the_command_writes_step_outputs(self):
+        """It writes skipped and an empty bucket to GITHUB_OUTPUT and exits zero."""
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "output"
+            os.environ["GITHUB_OUTPUT"] = str(output)
+            try:
+                code = subject.main(["upload-plan", "--upload", "true", "--bucket", "", "--environment", "staging", "--role", "arn"])
+            finally:
+                del os.environ["GITHUB_OUTPUT"]
+            self.assertEqual(code, 0)
+            lines = output.read_text().splitlines()
+            self.assertIn("bucket=", lines)
+            self.assertIn("skipped=true", lines)
+            self.assertIn("needs-aws=false", lines)
+
+    def test_the_command_fails_when_the_bucket_is_required(self):
+        """It exits non-zero when require-bucket is true and no bucket is set."""
+        self.assertEqual(subject.main(["upload-plan", "--upload", "true", "--require-bucket", "true", "--role", "arn"]), 1)
+
+
 class ZipTests(unittest.TestCase):
     """write_deterministic_zip."""
     def build_zip(self, root: Path, files: dict[str, bytes], zip_name: str) -> tuple[str, bytes]:

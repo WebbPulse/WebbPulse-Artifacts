@@ -112,13 +112,17 @@ GitHub Environment:
    lockfile.
 2. Exports `uv.lock` to pinned requirements (or takes a `requirements.txt`
    as is) and installs binary wheels only, for `aarch64-manylinux_2_28` and the
-   given Python version, into a flat package directory. A dependency with no
+   given Python version, into a flat package directory, then removes the `.lock`
+   file and the `bin/` console-script launchers `uv pip install --target` leaves
+   at the root (their shebangs name the runner's interpreter). `dist-info`
+   directories stay, `RECORD` included, because `importlib.metadata` reads them;
+   a `bin/` holding `__init__.py` is a package and stays. A dependency with no
    matching wheel fails the build. The platform is `manylinux_2_28` rather than
    `manylinux2014` because some dependencies (Pillow 13, cbor2) publish aarch64
    wheels only for glibc 2.28 and later. The `python3.13` Lambda runtime runs on
    Amazon Linux 2023, glibc 2.34, so any `manylinux_2_28` wheel loads there.
    Lower it only for an older runtime on Amazon Linux 2 (glibc 2.26).
-3. Copies each source path in under its basename, checks the handler is there
+3. Copies each source path in under its basename (see Source paths below), checks the handler is there
    (a handler file such as `run.sh` must be a regular file with an execute bit;
    a dotted handler's module must exist), checks `import-target`'s module is
    there, and strips `__pycache__`, bytecode, `tests`/`test` directories below
@@ -135,7 +139,9 @@ GitHub Environment:
    `import-target` and a dotted handler, it imports the handler's module and
    also fails if the attribute is not callable.
 7. Uploads to `<key-prefix>/<artifact-name>/<content-hash>.zip` with
-   `If-None-Match: *`, skipping the upload when the key already exists.
+   `If-None-Match: *`, skipping the upload when the key already exists. The
+   upload is skipped altogether when `upload` is `false`, or when no bucket is
+   set (see Skipping the upload below).
 
 The key is content-addressed, so a commit that changes nothing in the package
 reuses the existing object and Terraform sees no change.
@@ -156,13 +162,15 @@ Inputs:
 | `uv-version` | `0.12.10` | |
 | `max-unzipped-mb` | `200` | |
 | `keep-aws-sdk` | `auto` | `auto`, `true` or `false` |
-| `upgrade-packages` | empty | one per line, re-resolved to the newest version first, as the image builds do for `webbpulse` |
+| `upgrade-packages` | empty | one per line, re-resolved to the newest version first, as the image builds do for `webbpulse`; pass `webbpulse` (see below) |
 | `uv-export-args` | empty | one per line, for example `--extra=lambda` |
 | `exclude-patterns` | empty | fnmatch patterns against package-relative paths |
 | `import-check` | `true` | |
 | `import-env` | empty | `KEY=VALUE` lines for the import smoke only |
 | `importtime-top` | `25` | |
-| `artifact-bucket` / `artifact-bucket-variable` | empty / `LAMBDA_ARTIFACT_BUCKET` | literal bucket, else the environment variable |
+| `upload` | `true` | `false` builds and checks the zip but writes nothing to S3 |
+| `require-bucket` | `false` | `true` fails the job when no bucket is set, instead of skipping the upload |
+| `artifact-bucket` / `artifact-bucket-variable` | empty / `LAMBDA_ARTIFACT_BUCKET` | literal bucket, else the environment variable; both empty skips the upload |
 | `key-prefix` | `lambda` | |
 | `role-to-assume` / `role-arn-variable` | empty / `AWS_DEPLOY_ROLE_ARN` | literal role ARN, else the environment variable |
 | `aws-region` | `us-west-2` | |
@@ -175,13 +183,54 @@ Outputs:
 
 | Output | |
 | --- | --- |
-| `s3-bucket` | bucket holding the zip |
-| `s3-key` | `<key-prefix>/<artifact-name>/<content-hash>.zip` |
+| `s3-bucket` | bucket holding the zip, empty when the upload was skipped |
+| `s3-key` | `<key-prefix>/<artifact-name>/<content-hash>.zip`, empty when the upload was skipped |
 | `s3-object-version` | version id, empty on an unversioned bucket |
 | `content-hash` | hex sha256 of the package contents |
 | `source-code-hash` | base64 sha256 of the stored zip's bytes, for `source_code_hash` |
 | `unzipped-bytes` | unzipped size |
-| `uploaded` | `true` when this run uploaded, `false` when the key existed |
+| `uploaded` | `true` when this run uploaded, `false` when the key existed or the upload was skipped |
+| `skipped` | `true` when no upload was attempted, because `upload` is `false` or no bucket is set |
+
+`content-hash`, `unzipped-bytes` and the import check are reported whether or
+not the upload runs. `source-code-hash` and `s3-object-version` are empty on a
+skip.
+
+#### Source paths flatten to their basenames
+
+Each `source-paths` entry is copied to the zip root under its own basename,
+whatever directories it sits in: `backend/run.sh` becomes `run.sh`, and
+`backend/app` becomes `app/`. The handler and `import-target` are written
+against that flattened layout (`run.sh`, `app.domains.workspaces.entrypoint`),
+not the repository's. Two entries with the same basename, such as
+`backend/app` and `worker/app`, fail the build rather than merge.
+
+#### Pass `upgrade-packages: webbpulse`
+
+The image builds re-resolve `webbpulse` to its newest version at build time. The
+zip installs exactly what `uv.lock` pins unless `upgrade-packages` names the
+package, so a caller that leaves it empty ships the locked `webbpulse` in the
+zip while the image of the same commit ships the newest one. Every app that
+depends on `webbpulse` passes `upgrade-packages: webbpulse`. The default stays
+empty because the workflow also serves projects that do not depend on
+`webbpulse`, and naming a package the lock does not hold makes `uv lock` fail.
+
+#### Skipping the upload
+
+When `artifact-bucket` is empty and the Environment does not set
+`LAMBDA_ARTIFACT_BUCKET`, the job builds and checks the zip, skips the upload,
+sets `skipped` to `true` and `uploaded` to `false`, leaves `s3-bucket` and
+`s3-key` empty, and writes the reason to the job summary. It succeeds. This
+replaces a caller-side gate job: a caller's `if: vars.LAMBDA_ARTIFACT_BUCKET`
+cannot see Environment-scoped variables, but this job runs inside the
+Environment and can. `upload: false` skips the same way on purpose, for example
+a pull-request build. `require-bucket: true` restores the hard failure.
+
+A skip needs no AWS credentials unless `codeartifact-domain` is set, in which
+case the role is still assumed to mint the CodeArtifact token. A bucket that is
+set but unreachable, or a role that cannot read or write it, still fails the
+job. `lambda-api-deploy.yml` skips on an empty `s3-key`, so it can follow this
+job with no `if:`.
 
 A caller:
 
@@ -204,6 +253,7 @@ jobs:
       upgrade-packages: webbpulse
 
   apply:
+    if: needs.zip.outputs.skipped != 'true'
     needs: zip
     runs-on: ubuntu-latest
     steps:

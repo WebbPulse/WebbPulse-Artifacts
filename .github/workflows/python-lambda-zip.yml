@@ -65,7 +65,10 @@ on:
         required: false
         default: "auto"
       upgrade-packages:
-        description: "Packages, one per line, re-resolved to their newest version before export, as the image builds do for webbpulse. uv.lock only."
+        description: >-
+          Packages, one per line, re-resolved to their newest version before export, as the image
+          builds do for webbpulse. uv.lock only. Pass webbpulse here, or the zip ships the locked
+          version while the image ships the newest.
         type: string
         required: false
         default: ""
@@ -94,8 +97,18 @@ on:
         type: number
         required: false
         default: 25
+      upload:
+        description: "Upload the zip to S3. false builds and checks the zip, reports content-hash, and leaves s3-bucket and s3-key empty."
+        type: boolean
+        required: false
+        default: true
+      require-bucket:
+        description: "Fail when no bucket is set. When false, a missing bucket skips the upload and the job still succeeds."
+        type: boolean
+        required: false
+        default: false
       artifact-bucket:
-        description: "S3 bucket the zip is uploaded to. Empty reads the variable named by artifact-bucket-variable."
+        description: "S3 bucket the zip is uploaded to. Empty reads the variable named by artifact-bucket-variable; when that is empty too, the upload is skipped unless require-bucket is true."
         type: string
         required: false
         default: ""
@@ -169,8 +182,11 @@ on:
         description: "Unzipped size of the package."
         value: ${{ jobs.build.outputs.unzipped-bytes }}
       uploaded:
-        description: "true when this run uploaded the zip, false when the key already existed."
+        description: "true when this run uploaded the zip, false when the key already existed or the upload was skipped."
         value: ${{ jobs.build.outputs.uploaded }}
+      skipped:
+        description: "true when no upload was attempted, because upload is false or no bucket is set. s3-bucket and s3-key are then empty."
+        value: ${{ jobs.build.outputs.skipped }}
 
 permissions:
   contents: read
@@ -184,13 +200,14 @@ jobs:
       contents: read
       id-token: write
     outputs:
-      s3-bucket: ${{ steps.values.outputs.bucket }}
+      s3-bucket: ${{ steps.plan.outputs.bucket }}
       s3-key: ${{ steps.upload.outputs.key }}
       s3-object-version: ${{ steps.upload.outputs.version-id }}
       content-hash: ${{ steps.build.outputs.content-hash }}
       source-code-hash: ${{ steps.upload.outputs.source-code-hash }}
       unzipped-bytes: ${{ steps.build.outputs.unzipped-bytes }}
-      uploaded: ${{ steps.upload.outputs.uploaded }}
+      uploaded: ${{ steps.upload.outputs.uploaded || 'false' }}
+      skipped: ${{ steps.plan.outputs.skipped }}
     steps:
       - name: Resolve the environment values
         id: values
@@ -203,10 +220,8 @@ jobs:
           IMPORT_TARGET: ${{ inputs.import-target }}
           IMPORT_CHECK: ${{ inputs.import-check }}
           ROLE_INPUT: ${{ inputs.role-to-assume }}
-          ROLE_VARIABLE: ${{ inputs.role-arn-variable }}
           ROLE_FROM_VARIABLE: ${{ vars[inputs.role-arn-variable] }}
           BUCKET_INPUT: ${{ inputs.artifact-bucket }}
-          BUCKET_VARIABLE: ${{ inputs.artifact-bucket-variable }}
           BUCKET_FROM_VARIABLE: ${{ vars[inputs.artifact-bucket-variable] }}
           CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
           OWNER_INPUT: ${{ inputs.codeartifact-domain-owner }}
@@ -238,14 +253,6 @@ jobs:
           BUCKET="${BUCKET_INPUT:-$BUCKET_FROM_VARIABLE}"
           OWNER="${OWNER_INPUT:-$OWNER_FROM_VARIABLE}"
 
-          if [ -z "$ROLE" ]; then
-            echo "::error::role-to-assume is empty and vars.${ROLE_VARIABLE} is not set on the ${ENVIRONMENT} environment."
-            exit 1
-          fi
-          if [ -z "$BUCKET" ]; then
-            echo "::error::artifact-bucket is empty and vars.${BUCKET_VARIABLE} is not set on the ${ENVIRONMENT} environment."
-            exit 1
-          fi
           if [ -n "$CODEARTIFACT_DOMAIN" ] && [ -z "$OWNER" ]; then
             echo "::error::codeartifact-domain is set, but codeartifact-domain-owner is empty and vars.${OWNER_VARIABLE} is not set on the ${ENVIRONMENT} environment."
             exit 1
@@ -300,6 +307,29 @@ jobs:
           sparse-checkout: scripts/python-lambda-zip
           persist-credentials: false
 
+      - name: Decide whether to upload
+        id: plan
+        env:
+          UPLOAD: ${{ inputs.upload }}
+          REQUIRE_BUCKET: ${{ inputs.require-bucket }}
+          BUCKET: ${{ steps.values.outputs.bucket }}
+          BUCKET_VARIABLE: ${{ inputs.artifact-bucket-variable }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          ROLE: ${{ steps.values.outputs.role }}
+          ROLE_VARIABLE: ${{ inputs.role-arn-variable }}
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+        run: |
+          set -euo pipefail
+          python3 .lambda-zip-tooling/scripts/python-lambda-zip/build_lambda_zip.py upload-plan \
+            --upload "$UPLOAD" \
+            --require-bucket "$REQUIRE_BUCKET" \
+            --bucket "$BUCKET" \
+            --bucket-variable "$BUCKET_VARIABLE" \
+            --environment "$ENVIRONMENT" \
+            --role "$ROLE" \
+            --role-variable "$ROLE_VARIABLE" \
+            --codeartifact-domain "$CODEARTIFACT_DOMAIN"
+
       - name: Set up Python
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -314,6 +344,7 @@ jobs:
           cache-dependency-glob: ${{ inputs.lockfile }}
 
       - name: Configure AWS credentials via OIDC
+        if: steps.plan.outputs.needs-aws == 'true'
         uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c
         with:
           role-to-assume: ${{ steps.values.outputs.role }}
@@ -400,8 +431,9 @@ jobs:
 
       - name: Upload the zip unless the key exists
         id: upload
+        if: steps.plan.outputs.skipped != 'true'
         env:
-          BUCKET: ${{ steps.values.outputs.bucket }}
+          BUCKET: ${{ steps.plan.outputs.bucket }}
           KEY_BASE: ${{ steps.values.outputs.key-base }}
           CONTENT_HASH: ${{ steps.build.outputs.content-hash }}
           ZIP_PATH: ${{ steps.build.outputs.zip-path }}
@@ -464,9 +496,11 @@ jobs:
       - name: Summarise the artifact
         env:
           ARTIFACT_NAME: ${{ inputs.artifact-name }}
-          BUCKET: ${{ steps.values.outputs.bucket }}
+          BUCKET: ${{ steps.plan.outputs.bucket }}
+          SKIPPED: ${{ steps.plan.outputs.skipped }}
+          SKIP_REASON: ${{ steps.plan.outputs.reason }}
           KEY: ${{ steps.upload.outputs.key }}
-          UPLOADED: ${{ steps.upload.outputs.uploaded }}
+          UPLOADED: ${{ steps.upload.outputs.uploaded || 'false' }}
           CONTENT_HASH: ${{ steps.build.outputs.content-hash }}
           SOURCE_CODE_HASH: ${{ steps.upload.outputs.source-code-hash }}
           UNZIPPED_BYTES: ${{ steps.build.outputs.unzipped-bytes }}
@@ -475,15 +509,26 @@ jobs:
           AWS_SDK_KEPT: ${{ steps.build.outputs.aws-sdk-kept }}
           TOOLING: ${{ steps.tooling.outputs.repository }}@${{ steps.tooling.outputs.sha }}
         run: |
+          if [ "$SKIPPED" = "true" ]; then
+            echo "::notice::Upload skipped: ${SKIP_REASON}. The zip was built and checked; s3-bucket and s3-key are empty."
+          fi
           {
             echo "## Lambda zip: ${ARTIFACT_NAME}"
             echo
+            if [ "$SKIPPED" = "true" ]; then
+              echo "**Upload skipped: ${SKIP_REASON}.** The zip was built and checked, but nothing was written to S3, so s3-bucket and s3-key are empty."
+              echo
+            fi
             echo "| Field | Value |"
             echo "| --- | --- |"
-            echo "| Object | \`s3://${BUCKET}/${KEY}\` |"
+            if [ "$SKIPPED" = "true" ]; then
+              echo "| Object | not uploaded |"
+            else
+              echo "| Object | \`s3://${BUCKET}/${KEY}\` |"
+            fi
             echo "| Uploaded by this run | ${UPLOADED} |"
             echo "| Content hash | \`${CONTENT_HASH}\` |"
-            echo "| source_code_hash | \`${SOURCE_CODE_HASH}\` |"
+            echo "| source_code_hash | \`${SOURCE_CODE_HASH:-n/a}\` |"
             echo "| Unzipped | $(( UNZIPPED_BYTES / 1048576 )) MiB, ${FILE_COUNT} files |"
             echo "| Zipped | $(( ZIPPED_BYTES / 1048576 )) MiB |"
             echo "| AWS SDK kept | ${AWS_SDK_KEPT} |"
