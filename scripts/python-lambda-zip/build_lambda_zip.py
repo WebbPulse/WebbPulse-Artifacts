@@ -65,6 +65,79 @@ class BuildResult:
         }
 
 
+@dataclass(frozen=True)
+class UploadPlan:
+    """Whether the zip is uploaded, where to, and whether the job needs AWS credentials."""
+
+    bucket: str
+    skipped: bool
+    reason: str
+    needs_aws: bool
+
+    def outputs(self) -> dict[str, str]:
+        """Render the plan as GitHub step outputs.
+
+        Returns:
+            The output names mapped to their string values.
+        """
+        return {
+            "bucket": self.bucket,
+            "skipped": "true" if self.skipped else "false",
+            "reason": self.reason,
+            "needs-aws": "true" if self.needs_aws else "false",
+        }
+
+
+def plan_upload(
+    upload: bool,
+    require_bucket: bool,
+    bucket: str,
+    bucket_variable: str,
+    environment: str,
+    role: str,
+    role_variable: str,
+    codeartifact_domain: str,
+) -> UploadPlan:
+    """Decide whether the zip is uploaded, and check the values the decision depends on.
+
+    The upload is skipped when upload is false, or when no bucket is set and require_bucket is
+    false. A skipped upload needs AWS credentials only for CodeArtifact.
+
+    Args:
+        upload: The upload input.
+        require_bucket: Fail instead of skipping when no bucket is set.
+        bucket: The resolved bucket, empty when neither the input nor the variable sets one.
+        bucket_variable: Name of the environment variable the bucket is read from.
+        environment: The GitHub Environment the job binds to.
+        role: The resolved role ARN, possibly empty.
+        role_variable: Name of the environment variable the role is read from.
+        codeartifact_domain: The CodeArtifact domain, empty for public PyPI.
+
+    Returns:
+        The upload plan.
+
+    Raises:
+        BuildError: require_bucket is set and no bucket is, or AWS credentials are needed and no
+            role is set.
+    """
+    if not upload:
+        plan = UploadPlan(bucket="", skipped=True, reason="upload is false", needs_aws=bool(codeartifact_domain))
+    elif not bucket:
+        if require_bucket:
+            raise BuildError(f"artifact-bucket is empty and vars.{bucket_variable} is not set on the {environment} environment.")
+        plan = UploadPlan(
+            bucket="",
+            skipped=True,
+            reason=f"artifact-bucket is empty and vars.{bucket_variable} is not set on the {environment} environment",
+            needs_aws=bool(codeartifact_domain),
+        )
+    else:
+        plan = UploadPlan(bucket=bucket, skipped=False, reason="", needs_aws=True)
+    if plan.needs_aws and not role:
+        raise BuildError(f"role-to-assume is empty and vars.{role_variable} is not set on the {environment} environment.")
+    return plan
+
+
 def normalize_name(name: str) -> str:
     """Normalize a distribution name the way PEP 503 does.
 
@@ -339,6 +412,32 @@ def install_dependencies(
     run(command, cwd=cwd)
 
 
+def remove_install_leftovers(stage: Path) -> list[str]:
+    """Remove what uv pip install --target leaves at the package root beside the packages.
+
+    uv writes an empty .lock file into the target, and console-script launchers into bin/
+    whose shebangs name the build runner's interpreter, so none of them can run in Lambda.
+    A bin/ holding __init__.py is an importable package and stays. dist-info directories,
+    RECORD included, stay because importlib.metadata reads them.
+
+    Args:
+        stage: The package directory, before any source path is copied into it.
+
+    Returns:
+        The package-relative paths removed.
+    """
+    removed = []
+    lock = stage / ".lock"
+    if lock.is_file() and not lock.is_symlink():
+        lock.unlink()
+        removed.append(".lock")
+    scripts = stage / "bin"
+    if scripts.is_dir() and not scripts.is_symlink() and not (scripts / "__init__.py").exists():
+        shutil.rmtree(scripts)
+        removed.append("bin")
+    return removed
+
+
 def copy_sources(sources: list[Path], stage: Path) -> None:
     """Copy each source path into the package root under its basename.
 
@@ -609,12 +708,13 @@ def build(args: argparse.Namespace) -> BuildResult:
         )
         install_dependencies(requirements, has_hashes, stage, args.python_version, args.python_platform, work_dir)
 
+    removed = remove_install_leftovers(stage)
     copy_sources(sources, stage)
     check_handler(stage, args.handler)
     if args.import_target:
         module, _ = resolve_import_target(args.handler, args.import_target)
         check_module_source(stage, module)
-    removed = strip_tree(stage, keep_aws_sdk, expand_lines(args.exclude))
+    removed += strip_tree(stage, keep_aws_sdk, expand_lines(args.exclude))
 
     files = collect_files(stage)
     if not files:
@@ -777,7 +877,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         argv: Arguments after the program name.
 
     Returns:
-        The parsed namespace, with command set to build or importtime.
+        The parsed namespace, with command set to build, importtime or upload-plan.
     """
     parser = argparse.ArgumentParser(description="Build a deterministic Python Lambda zip.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -804,11 +904,45 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     importtime_parser.add_argument("--top", type=int, default=25)
     importtime_parser.add_argument("--env", action="append", default=[])
 
+    plan_parser = commands.add_parser("upload-plan")
+    plan_parser.add_argument("--upload", choices=("true", "false"), required=True)
+    plan_parser.add_argument("--require-bucket", choices=("true", "false"), default="false")
+    plan_parser.add_argument("--bucket", default="")
+    plan_parser.add_argument("--bucket-variable", default="LAMBDA_ARTIFACT_BUCKET")
+    plan_parser.add_argument("--environment", default="")
+    plan_parser.add_argument("--role", default="")
+    plan_parser.add_argument("--role-variable", default="AWS_DEPLOY_ROLE_ARN")
+    plan_parser.add_argument("--codeartifact-domain", default="")
+
     return parser.parse_args(argv)
 
 
+def upload_plan(args: argparse.Namespace) -> UploadPlan:
+    """Build the upload plan from parsed upload-plan arguments.
+
+    Args:
+        args: Parsed upload-plan arguments.
+
+    Returns:
+        The upload plan.
+
+    Raises:
+        BuildError: The plan's checks fail.
+    """
+    return plan_upload(
+        upload=args.upload == "true",
+        require_bucket=args.require_bucket == "true",
+        bucket=args.bucket,
+        bucket_variable=args.bucket_variable,
+        environment=args.environment,
+        role=args.role,
+        role_variable=args.role_variable,
+        codeartifact_domain=args.codeartifact_domain,
+    )
+
+
 def main(argv: list[str]) -> int:
-    """Run the build or importtime command.
+    """Run the build, importtime or upload-plan command.
 
     Args:
         argv: Arguments after the program name.
@@ -820,6 +954,9 @@ def main(argv: list[str]) -> int:
     try:
         if args.command == "build":
             write_outputs(build(args).outputs())
+            return 0
+        if args.command == "upload-plan":
+            write_outputs(upload_plan(args).outputs())
             return 0
         return importtime(args)
     except BuildError as error:
