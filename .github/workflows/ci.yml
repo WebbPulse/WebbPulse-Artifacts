@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflow-lint:
+    name: Lint workflows
+    uses: WebbPulse/.github/.github/workflows/workflow-lint.yml@v3
+
+  all-checks-passed:
+    name: all-checks-passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [workflow-lint]
+    if: always()
+    steps:
+      - name: Fail unless every upstream job succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$RESULTS"
+          for required in workflow-lint; do
+            result="$(echo "$RESULTS" | jq -r --arg job "$required" '.[$job].result')"
+            if [ "$result" != "success" ]; then
+              echo "::error::$required did not succeed: $result"
+              exit 1
+            fi
+          done
