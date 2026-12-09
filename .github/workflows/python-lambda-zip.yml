@@ -195,6 +195,7 @@ jobs:
   build:
     name: Build ${{ inputs.artifact-name }}
     runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
     environment: ${{ inputs.environment }}
     permissions:
       contents: read
