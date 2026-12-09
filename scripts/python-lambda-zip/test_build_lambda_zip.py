@@ -1,9 +1,11 @@
 import hashlib
 import os
 import stat
+import subprocess
 import tempfile
 import unittest
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
 
 import build_lambda_zip as subject
@@ -418,6 +420,160 @@ class UploadPlanTests(unittest.TestCase):
     def test_the_command_fails_when_the_bucket_is_required(self):
         """It exits non-zero when require-bucket is true and no bucket is set."""
         self.assertEqual(subject.main(["upload-plan", "--upload", "true", "--require-bucket", "true", "--role", "arn"]), 1)
+
+
+HEAD_NOT_FOUND = "An error occurred (404) when calling the HeadObject operation: Not Found"
+HEAD_FORBIDDEN = "An error occurred (403) when calling the HeadObject operation: Forbidden"
+BOOTSTRAP_KEY = "lambda/demo-api/bootstrap.zip"
+SOURCE_KEY = "lambda/demo-api/abc123.zip"
+
+
+class FakeS3:
+    """Answers head-object from a canned (exit code, stderr) and records every command."""
+
+    def __init__(self, head: tuple[int, str], copy: tuple[int, str] = (0, "")) -> None:
+        """Store the answers.
+
+        Args:
+            head: Exit code and stderr head-object returns.
+            copy: Exit code and stderr copy-object returns.
+        """
+        self.head = head
+        self.copy = copy
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+        """Answer one command.
+
+        Args:
+            command: The AWS CLI command.
+
+        Returns:
+            The canned process result for head-object or copy-object.
+        """
+        arguments = list(command)
+        self.calls.append(arguments)
+        code, stderr = self.head if arguments[2] == "head-object" else self.copy
+        return subprocess.CompletedProcess(arguments, code, stdout="{}" if code == 0 else "", stderr=stderr)
+
+    def operations(self) -> list[str]:
+        """List the s3api operations called, in order.
+
+        Returns:
+            The operation names.
+        """
+        return [call[2] for call in self.calls]
+
+
+class SeedBootstrapTests(unittest.TestCase):
+    """seed_bootstrap and the seed-bootstrap command."""
+
+    def seed(self, fake: FakeS3, bootstrap_key: str = BOOTSTRAP_KEY) -> subject.SeedResult:
+        """Call seed_bootstrap against the fake.
+
+        Args:
+            fake: The fake AWS CLI.
+            bootstrap_key: The key to seed.
+
+        Returns:
+            The seed result.
+        """
+        return subject.seed_bootstrap("bucket", SOURCE_KEY, bootstrap_key, "us-west-2", fake)
+
+    def test_a_missing_key_is_seeded(self) -> None:
+        """It copies the zip to the bootstrap key when HeadObject answers 404."""
+        fake = FakeS3(head=(254, HEAD_NOT_FOUND))
+        result = self.seed(fake)
+        self.assertTrue(result.seeded)
+        self.assertEqual(fake.operations(), ["head-object", "copy-object"])
+        copy = fake.calls[1]
+        self.assertEqual(copy[copy.index("--key") + 1], BOOTSTRAP_KEY)
+        self.assertEqual(copy[copy.index("--copy-source") + 1], f"bucket/{SOURCE_KEY}")
+
+    def test_a_no_such_key_answer_is_seeded(self) -> None:
+        """It treats NoSuchKey as missing too."""
+        fake = FakeS3(head=(254, "An error occurred (NoSuchKey) when calling the HeadObject operation: Not Found"))
+        self.assertTrue(self.seed(fake).seeded)
+
+    def test_an_existing_key_is_left_untouched(self) -> None:
+        """It never copies over a bootstrap key that already exists."""
+        fake = FakeS3(head=(0, ""))
+        result = self.seed(fake)
+        self.assertFalse(result.seeded)
+        self.assertEqual(fake.operations(), ["head-object"])
+
+    def test_other_head_errors_fail(self) -> None:
+        """It fails, without copying, when HeadObject fails for another reason."""
+        fake = FakeS3(head=(254, HEAD_FORBIDDEN))
+        with self.assertRaisesRegex(subject.BuildError, r"\(403\)"):
+            self.seed(fake)
+        self.assertEqual(fake.operations(), ["head-object"])
+
+    def test_a_head_failure_with_no_stderr_fails(self) -> None:
+        """It fails when HeadObject exits non-zero with nothing on stderr."""
+        with self.assertRaisesRegex(subject.BuildError, "exit code 255"):
+            self.seed(FakeS3(head=(255, "")))
+
+    def test_a_failed_copy_fails(self) -> None:
+        """It fails when the copy itself fails."""
+        fake = FakeS3(head=(254, HEAD_NOT_FOUND), copy=(254, "An error occurred (AccessDenied) when calling the CopyObject operation"))
+        with self.assertRaisesRegex(subject.BuildError, "AccessDenied"):
+            self.seed(fake)
+
+    def test_an_empty_key_calls_nothing(self) -> None:
+        """It seeds nothing and calls no AWS command when no bootstrap key is set."""
+        fake = FakeS3(head=(0, ""))
+        self.assertFalse(self.seed(fake, bootstrap_key="").seeded)
+        self.assertEqual(fake.calls, [])
+
+    def test_a_slash_bounded_key_fails(self) -> None:
+        """It rejects a key with a leading or trailing slash before calling S3."""
+        fake = FakeS3(head=(0, ""))
+        for key in ("/lambda/bootstrap.zip", "lambda/demo-api/"):
+            with self.subTest(key=key), self.assertRaisesRegex(subject.BuildError, "slash"):
+                self.seed(fake, bootstrap_key=key)
+        self.assertEqual(fake.calls, [])
+
+    def run_command(self, fake: FakeS3) -> tuple[int, list[str]]:
+        """Run the seed-bootstrap command with GITHUB_OUTPUT pointed at a scratch file.
+
+        Args:
+            fake: The fake AWS CLI.
+
+        Returns:
+            The exit code and the lines written to GITHUB_OUTPUT.
+        """
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "output"
+            output.touch()
+            os.environ["GITHUB_OUTPUT"] = str(output)
+            try:
+                code = subject.main(
+                    ["seed-bootstrap", "--bucket", "bucket", "--source-key", SOURCE_KEY, "--bootstrap-key", BOOTSTRAP_KEY, "--region", "us-west-2"],
+                    runner=fake,
+                )
+            finally:
+                del os.environ["GITHUB_OUTPUT"]
+            return code, output.read_text().splitlines()
+
+    def test_the_command_reports_a_seed(self) -> None:
+        """It writes seeded=true to GITHUB_OUTPUT when it seeds."""
+        code, lines = self.run_command(FakeS3(head=(254, HEAD_NOT_FOUND)))
+        self.assertEqual(code, 0)
+        self.assertIn("seeded=true", lines)
+        self.assertIn(f"bootstrap-key={BOOTSTRAP_KEY}", lines)
+
+    def test_the_command_reports_an_existing_key(self) -> None:
+        """It writes seeded=false to GITHUB_OUTPUT when the key exists."""
+        code, lines = self.run_command(FakeS3(head=(0, "")))
+        self.assertEqual(code, 0)
+        self.assertIn("seeded=false", lines)
+
+    def test_the_command_fails_on_other_errors(self) -> None:
+        """It exits non-zero and writes no outputs when HeadObject is forbidden."""
+        code, lines = self.run_command(FakeS3(head=(254, HEAD_FORBIDDEN)))
+        self.assertEqual(code, 1)
+        self.assertEqual(lines, [])
 
 
 class ZipTests(unittest.TestCase):

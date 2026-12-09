@@ -117,6 +117,15 @@ on:
         type: string
         required: false
         default: "LAMBDA_ARTIFACT_BUCKET"
+      seed-bootstrap-key:
+        description: >-
+          Full key, in the artifact bucket, of the object a lambda-api function is created from on its
+          first apply, for example lambda/webbpulse-portfolio-api/bootstrap.zip. When set and the
+          object does not exist, the zip is copied there; an existing object is never overwritten.
+          Empty seeds nothing.
+        type: string
+        required: false
+        default: ""
       key-prefix:
         description: "Key prefix in front of <artifact-name>/<content-hash>.zip. Empty puts the artifact name first."
         type: string
@@ -187,6 +196,9 @@ on:
       skipped:
         description: "true when no upload was attempted, because upload is false or no bucket is set. s3-bucket and s3-key are then empty."
         value: ${{ jobs.build.outputs.skipped }}
+      bootstrap-seeded:
+        description: "true when this run copied the zip to seed-bootstrap-key because that object did not exist, false otherwise."
+        value: ${{ jobs.build.outputs.bootstrap-seeded }}
 
 permissions:
   contents: read
@@ -209,6 +221,7 @@ jobs:
       unzipped-bytes: ${{ steps.build.outputs.unzipped-bytes }}
       uploaded: ${{ steps.upload.outputs.uploaded || 'false' }}
       skipped: ${{ steps.plan.outputs.skipped }}
+      bootstrap-seeded: ${{ steps.seed.outputs.seeded || 'false' }}
     steps:
       - name: Resolve the environment values
         id: values
@@ -494,6 +507,23 @@ jobs:
             echo "source-code-hash=${STORED_HASH}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Seed the bootstrap object unless it exists
+        id: seed
+        if: steps.plan.outputs.skipped != 'true' && inputs.seed-bootstrap-key != ''
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+          BUCKET: ${{ steps.plan.outputs.bucket }}
+          SOURCE_KEY: ${{ steps.upload.outputs.key }}
+          BOOTSTRAP_KEY: ${{ inputs.seed-bootstrap-key }}
+          AWS_REGION_INPUT: ${{ inputs.aws-region }}
+        run: |
+          set -euo pipefail
+          "$PYTHON" .lambda-zip-tooling/scripts/python-lambda-zip/build_lambda_zip.py seed-bootstrap \
+            --bucket "$BUCKET" \
+            --source-key "$SOURCE_KEY" \
+            --bootstrap-key "$BOOTSTRAP_KEY" \
+            --region "$AWS_REGION_INPUT"
+
       - name: Summarise the artifact
         env:
           ARTIFACT_NAME: ${{ inputs.artifact-name }}
@@ -502,6 +532,8 @@ jobs:
           SKIP_REASON: ${{ steps.plan.outputs.reason }}
           KEY: ${{ steps.upload.outputs.key }}
           UPLOADED: ${{ steps.upload.outputs.uploaded || 'false' }}
+          BOOTSTRAP_KEY: ${{ inputs.seed-bootstrap-key }}
+          BOOTSTRAP_SEEDED: ${{ steps.seed.outputs.seeded || 'false' }}
           CONTENT_HASH: ${{ steps.build.outputs.content-hash }}
           SOURCE_CODE_HASH: ${{ steps.upload.outputs.source-code-hash }}
           UNZIPPED_BYTES: ${{ steps.build.outputs.unzipped-bytes }}
@@ -528,6 +560,9 @@ jobs:
               echo "| Object | \`s3://${BUCKET}/${KEY}\` |"
             fi
             echo "| Uploaded by this run | ${UPLOADED} |"
+            if [ -n "$BOOTSTRAP_KEY" ]; then
+              echo "| Bootstrap \`${BOOTSTRAP_KEY}\` seeded by this run | ${BOOTSTRAP_SEEDED} |"
+            fi
             echo "| Content hash | \`${CONTENT_HASH}\` |"
             echo "| source_code_hash | \`${SOURCE_CODE_HASH:-n/a}\` |"
             echo "| Unzipped | $(( UNZIPPED_BYTES / 1048576 )) MiB, ${FILE_COUNT} files |"

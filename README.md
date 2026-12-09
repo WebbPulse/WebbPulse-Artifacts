@@ -142,6 +142,9 @@ GitHub Environment:
    `If-None-Match: *`, skipping the upload when the key already exists. The
    upload is skipped altogether when `upload` is `false`, or when no bucket is
    set (see Skipping the upload below).
+8. With `seed-bootstrap-key` set and the upload not skipped, copies the zip to
+   that key when the object does not exist yet (see Seeding the bootstrap
+   object below).
 
 The key is content-addressed, so a commit that changes nothing in the package
 reuses the existing object and Terraform sees no change.
@@ -171,6 +174,7 @@ Inputs:
 | `upload` | `true` | `false` builds and checks the zip but writes nothing to S3 |
 | `require-bucket` | `false` | `true` fails the job when no bucket is set, instead of skipping the upload |
 | `artifact-bucket` / `artifact-bucket-variable` | empty / `LAMBDA_ARTIFACT_BUCKET` | literal bucket, else the environment variable; both empty skips the upload |
+| `seed-bootstrap-key` | empty | full key of the `lambda-api` bootstrap object, for example `lambda/<artifact-name>/bootstrap.zip`; seeded only when missing |
 | `key-prefix` | `lambda` | |
 | `role-to-assume` / `role-arn-variable` | empty / `AWS_DEPLOY_ROLE_ARN` | literal role ARN, else the environment variable |
 | `aws-region` | `us-west-2` | |
@@ -191,10 +195,37 @@ Outputs:
 | `unzipped-bytes` | unzipped size |
 | `uploaded` | `true` when this run uploaded, `false` when the key existed or the upload was skipped |
 | `skipped` | `true` when no upload was attempted, because `upload` is `false` or no bucket is set |
+| `bootstrap-seeded` | `true` when this run copied the zip to `seed-bootstrap-key` because it was missing, otherwise `false` |
 
 `content-hash`, `unzipped-bytes` and the import check are reported whether or
 not the upload runs. `source-code-hash` and `s3-object-version` are empty on a
 skip.
+
+#### Seeding the bootstrap object
+
+The `lambda-api` module in `platform-modules` creates each function from
+`var.artifact` (`{ s3_bucket, s3_key }`), and that object must exist before the
+first `terraform apply`. Pass the key as `seed-bootstrap-key` and the workflow
+seeds it from the zip it just uploaded (or found at its content-addressed key):
+
+```yaml
+  zip:
+    uses: WebbPulse/WebbPulse-Artifacts/.github/workflows/python-lambda-zip.yml@<sha>
+    with:
+      environment: staging
+      artifact-name: webbpulse-portfolio-api
+      seed-bootstrap-key: lambda/webbpulse-portfolio-api/bootstrap.zip
+      # ...
+```
+
+The seed does a HeadObject on the key. On 404 or `NoSuchKey` it copies the zip
+there with CopyObject and sets `bootstrap-seeded` to `true`. When the object
+exists it is never overwritten, since Terraform ignores code changes after
+creation and `lambda-api-deploy.yml` publishes later versions. Any other
+HeadObject failure, such as a 403, fails the job. The seed is skipped when the
+upload is skipped. The role needs `s3:GetObject` and `s3:PutObject` on the
+bootstrap key as well as the zip's prefix, and `s3:ListBucket` on the bucket,
+or S3 answers a missing key with 403.
 
 #### Source paths flatten to their basenames
 
