@@ -82,6 +82,11 @@ on:
         type: string
         required: false
         default: ""
+      compile-bytecode:
+        description: "Ship unchecked-hash .pyc bytecode compiled by the python-version interpreter, so a cold start does not compile every module from source. false ships sources only."
+        type: boolean
+        required: false
+        default: true
       import-check:
         description: "Import import-target under python -X importtime and fail when it cannot be imported."
         type: boolean
@@ -408,6 +413,7 @@ jobs:
           UPGRADE_PACKAGES: ${{ inputs.upgrade-packages }}
           UV_EXPORT_ARGS: ${{ inputs.uv-export-args }}
           EXCLUDE_PATTERNS: ${{ inputs.exclude-patterns }}
+          COMPILE_BYTECODE: ${{ inputs.compile-bytecode }}
         run: |
           set -euo pipefail
           "$PYTHON" .lambda-zip-tooling/scripts/python-lambda-zip/build_lambda_zip.py build \
@@ -419,6 +425,8 @@ jobs:
             --python-platform "$PYTHON_PLATFORM" \
             --max-unzipped-mb "$MAX_UNZIPPED_MB" \
             --keep-aws-sdk "$KEEP_AWS_SDK" \
+            --compile-bytecode "$COMPILE_BYTECODE" \
+            --compile-python "$PYTHON" \
             "--source=${SOURCE_PATHS}" \
             "--upgrade-package=${UPGRADE_PACKAGES}" \
             "--export-arg=${UV_EXPORT_ARGS}" \
