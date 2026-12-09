@@ -15,6 +15,7 @@ import sys
 import tempfile
 import tomllib
 import zipfile
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +29,9 @@ MODULE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*
 EXECUTE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 REQUIREMENT_NAME_PATTERN = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 IMPORTTIME_LINE = re.compile(r"^import time:\s+(\d+)\s+\|\s+(\d+)\s+\|(\s*)(\S+)\s*$")
+HEAD_NOT_FOUND_MARKERS = ("(404)", "(NoSuchKey)")
+
+Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 
 
 class BuildError(Exception):
@@ -136,6 +140,122 @@ def plan_upload(
     if plan.needs_aws and not role:
         raise BuildError(f"role-to-assume is empty and vars.{role_variable} is not set on the {environment} environment.")
     return plan
+
+
+@dataclass(frozen=True)
+class SeedResult:
+    """Whether the bootstrap key was seeded from the uploaded zip."""
+
+    bootstrap_key: str
+    seeded: bool
+
+    def outputs(self) -> dict[str, str]:
+        """Render the result as GitHub step outputs.
+
+        Returns:
+            The output names mapped to their string values.
+        """
+        return {"bootstrap-key": self.bootstrap_key, "seeded": "true" if self.seeded else "false"}
+
+
+def aws_runner(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Run an AWS CLI command and capture its output.
+
+    Args:
+        command: The command and its arguments.
+
+    Returns:
+        The completed process, whatever its exit code.
+    """
+    return subprocess.run(list(command), capture_output=True, text=True, check=False)
+
+
+def last_error_line(result: subprocess.CompletedProcess[str]) -> str:
+    """Pick the line of a failed command's stderr that names the error.
+
+    Args:
+        result: The failed process.
+
+    Returns:
+        The last non-empty stderr line, or the exit code when stderr is empty.
+    """
+    stderr = result.stderr.strip()
+    return stderr.splitlines()[-1] if stderr else f"exit code {result.returncode}"
+
+
+def object_exists(bucket: str, key: str, region: str, runner: Runner) -> bool:
+    """Look an object up with HeadObject.
+
+    Args:
+        bucket: The bucket.
+        key: The object key.
+        region: The AWS region.
+        runner: Runs the AWS CLI command.
+
+    Returns:
+        True when the object exists, False when S3 answers 404 or NoSuchKey.
+
+    Raises:
+        BuildError: The lookup failed for any other reason, such as access denied or throttling.
+    """
+    result = runner(["aws", "s3api", "head-object", "--region", region, "--bucket", bucket, "--key", key, "--output", "json"])
+    if result.returncode == 0:
+        return True
+    if any(marker in result.stderr for marker in HEAD_NOT_FOUND_MARKERS):
+        return False
+    raise BuildError(f"Could not check whether s3://{bucket}/{key} exists: {last_error_line(result)}.")
+
+
+def seed_bootstrap(bucket: str, source_key: str, bootstrap_key: str, region: str, runner: Runner) -> SeedResult:
+    """Copy the uploaded zip to the bootstrap key when that key does not exist yet.
+
+    The bootstrap key is the object a lambda-api function is created from on its first apply. An
+    existing object is never overwritten, so the bootstrap stays fixed once it is seeded.
+
+    Args:
+        bucket: The artifact bucket, holding both keys.
+        source_key: Key of the zip this run uploaded or found.
+        bootstrap_key: Key to seed, empty to seed nothing.
+        region: The AWS region.
+        runner: Runs the AWS CLI commands.
+
+    Returns:
+        The seed result.
+
+    Raises:
+        BuildError: A key or the bucket is malformed, the lookup failed for a reason other than
+            the object not existing, or the copy failed.
+    """
+    if not bootstrap_key:
+        return SeedResult(bootstrap_key="", seeded=False)
+    if not bucket or not source_key:
+        raise BuildError("seed-bootstrap-key is set, but no bucket or zip key was resolved to copy from.")
+    if bootstrap_key.startswith("/") or bootstrap_key.endswith("/"):
+        raise BuildError(f"seed-bootstrap-key '{bootstrap_key}' must be an object key, without a leading or trailing slash.")
+    if object_exists(bucket, bootstrap_key, region, runner):
+        print(f"s3://{bucket}/{bootstrap_key} already exists, so it is left as it is.")
+        return SeedResult(bootstrap_key=bootstrap_key, seeded=False)
+    result = runner(
+        [
+            "aws",
+            "s3api",
+            "copy-object",
+            "--region",
+            region,
+            "--bucket",
+            bucket,
+            "--key",
+            bootstrap_key,
+            "--copy-source",
+            f"{bucket}/{source_key}",
+            "--output",
+            "json",
+        ]
+    )
+    if result.returncode != 0:
+        raise BuildError(f"Could not seed s3://{bucket}/{bootstrap_key} from {source_key}: {last_error_line(result)}.")
+    print(f"Seeded s3://{bucket}/{bootstrap_key} from {source_key}.")
+    return SeedResult(bootstrap_key=bootstrap_key, seeded=True)
 
 
 def normalize_name(name: str) -> str:
@@ -877,7 +997,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         argv: Arguments after the program name.
 
     Returns:
-        The parsed namespace, with command set to build, importtime or upload-plan.
+        The parsed namespace, with command set to build, importtime, upload-plan or seed-bootstrap.
     """
     parser = argparse.ArgumentParser(description="Build a deterministic Python Lambda zip.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -914,6 +1034,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     plan_parser.add_argument("--role-variable", default="AWS_DEPLOY_ROLE_ARN")
     plan_parser.add_argument("--codeartifact-domain", default="")
 
+    seed_parser = commands.add_parser("seed-bootstrap")
+    seed_parser.add_argument("--bucket", required=True)
+    seed_parser.add_argument("--source-key", required=True)
+    seed_parser.add_argument("--bootstrap-key", default="")
+    seed_parser.add_argument("--region", required=True)
+
     return parser.parse_args(argv)
 
 
@@ -941,11 +1067,12 @@ def upload_plan(args: argparse.Namespace) -> UploadPlan:
     )
 
 
-def main(argv: list[str]) -> int:
-    """Run the build, importtime or upload-plan command.
+def main(argv: list[str], runner: Runner = aws_runner) -> int:
+    """Run the build, importtime, upload-plan or seed-bootstrap command.
 
     Args:
         argv: Arguments after the program name.
+        runner: Runs the AWS CLI commands of seed-bootstrap.
 
     Returns:
         The process exit code.
@@ -957,6 +1084,9 @@ def main(argv: list[str]) -> int:
             return 0
         if args.command == "upload-plan":
             write_outputs(upload_plan(args).outputs())
+            return 0
+        if args.command == "seed-bootstrap":
+            write_outputs(seed_bootstrap(args.bucket, args.source_key, args.bootstrap_key, args.region, runner).outputs())
             return 0
         return importtime(args)
     except BuildError as error:
