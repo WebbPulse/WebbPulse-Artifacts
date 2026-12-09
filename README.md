@@ -286,6 +286,7 @@ python3 scripts/python-lambda-zip/build_lambda_zip.py build \
   --source backend/run.sh --handler run.sh \
   --import-target app.domains.workspaces.entrypoint --out-dir /tmp/lambda-zip
 python3 -m unittest discover -s scripts/python-lambda-zip
+python3 -m unittest discover -s scripts/lambda-api-deploy
 ```
 
 ### Deploying a lambda-api function
@@ -301,8 +302,13 @@ environment at a time (`concurrency: lambda-api-deploy-<environment>`, queued,
 never cancelled):
 
 1. Checks `deploy-targets` is a JSON object of function name to a list of alias
-   names, and reads every alias's current version. A missing function or alias,
-   or a role that cannot read one, fails here, before anything changes.
+   names, then looks each function up with `GetFunction`. A function Lambda
+   answers `ResourceNotFoundException` for is skipped with a `::notice::`
+   naming it: Terraform has not created it yet, and the first deploy after the
+   apply that creates it ships it. Any other error from the lookup, such as
+   access denied, fails the job. It then reads the current version of every
+   alias of the functions that exist. A missing alias, or a role that cannot
+   read one, fails here, before anything changes.
 2. For each function, waits for any update in flight (`function-updated-v2`),
    calls `UpdateFunctionCode` with the bucket, key and object version and
    `--publish`, waits for `$LATEST` to settle and for the new version to be
@@ -319,6 +325,12 @@ never cancelled):
 5. Writes a job summary, on failure too: every alias with its version before and
    after, whether it moved, and an `aws lambda update-alias` rollback command for
    each alias that did.
+
+When none of the target functions exist yet, the job succeeds with a notice per
+function: nothing is published, no alias moves, and the smoke check is skipped.
+`deployed-functions` is then `[]` and `skipped-functions` lists them all, so a
+caller needs no gate on `LAMBDA_DEPLOY_TARGETS` for a first deploy that runs
+before the apply. Functions that exist are deployed exactly as before.
 
 When `s3-key` is empty the job skips the deploy: it writes a skip line to the
 job summary, sets `skipped` to `true`, and succeeds without assuming the role or
@@ -357,6 +369,8 @@ Outputs:
 | `published-versions` | JSON object of function name to the version this run published |
 | `alias-moves` | JSON list of `{function, alias, from, to}` for every alias this run moved |
 | `skipped` | `true` when `s3-key` was empty and nothing was deployed |
+| `deployed-functions` | JSON list of the target functions that exist and that this run deployed to; `[]` when nothing was deployed |
+| `skipped-functions` | JSON list of the target functions skipped because they do not exist yet |
 
 A caller, chained after the zip build:
 
@@ -605,6 +619,7 @@ so, which keeps them out of forked pull request runs.
 │       ├── Dockerfile           Python 3.13 plus the Lambda Web Adapter, both pinned by digest
 │       └── README.md            what the image carries, and why there is no builder image
 ├── scripts/
+│   ├── lambda-api-deploy/       the target check the deploy workflow runs, and its tests
 │   └── python-lambda-zip/       the packaging script the zip workflow runs, and its tests
 └── terraform/
     ├── versions.tf        required_version and providers; the runner writes the backend
