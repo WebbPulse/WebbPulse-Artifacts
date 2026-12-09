@@ -74,6 +74,11 @@ on:
         type: number
         required: false
         default: 6
+      require-deploy:
+        description: "true fails the job when it would publish nothing: an empty s3-key, or a target function that does not exist. false, the default, skips those with a notice and succeeds."
+        type: boolean
+        required: false
+        default: false
       runner:
         description: "Runner label."
         type: string
@@ -126,6 +131,7 @@ jobs:
           ENVIRONMENT: ${{ inputs.environment }}
           BUCKET: ${{ inputs.s3-bucket }}
           KEY: ${{ inputs.s3-key }}
+          REQUIRE_DEPLOY: ${{ inputs.require-deploy }}
           TARGETS_INPUT: ${{ inputs.deploy-targets }}
           TARGETS_VARIABLE: ${{ inputs.deploy-targets-variable }}
           TARGETS_FROM_VARIABLE: ${{ inputs.deploy-targets-variable != '' && vars[inputs.deploy-targets-variable] || '' }}
@@ -140,8 +146,12 @@ jobs:
           mkdir -p "$STATE_DIR"
 
           if [ -z "$KEY" ]; then
-            echo "::notice::s3-key is empty, so the deploy to ${ENVIRONMENT} is skipped. Nothing was published and no alias moved."
             echo "skipped=true" >> "$GITHUB_OUTPUT"
+            if [ "$REQUIRE_DEPLOY" = "true" ]; then
+              echo "::error::require-deploy is true, but s3-key is empty, so the deploy to ${ENVIRONMENT} would publish nothing. The zip job skipped its upload; check that the environment sets its artifact bucket."
+              exit 1
+            fi
+            echo "::notice::s3-key is empty, so the deploy to ${ENVIRONMENT} is skipped. Nothing was published and no alias moved."
             exit 0
           fi
           echo "skipped=false" >> "$GITHUB_OUTPUT"
@@ -240,14 +250,20 @@ jobs:
         if: steps.values.outputs.skipped != 'true'
         env:
           ENVIRONMENT: ${{ inputs.environment }}
+          REQUIRE_DEPLOY: ${{ inputs.require-deploy }}
         run: |
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          STRICT_ARGS=()
+          if [ "$REQUIRE_DEPLOY" = "true" ]; then
+            STRICT_ARGS=(--require-deploy)
+          fi
           python3 .lambda-api-deploy-tooling/scripts/lambda-api-deploy/deploy_targets.py presence \
             --targets "$STATE_DIR/targets.json" \
             --requested-out "$STATE_DIR/requested.json" \
             --region "$AWS_REGION_INPUT" \
-            --environment "$ENVIRONMENT"
+            --environment "$ENVIRONMENT" \
+            "${STRICT_ARGS[@]}"
 
       - name: Read the current alias versions
         if: steps.presence.outputs.any-present == 'true'
@@ -368,6 +384,24 @@ jobs:
             exit 1
           fi
 
+      - name: Verify the aliases serve the published code
+        if: steps.presence.outputs.any-present == 'true'
+        env:
+          SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          if python3 .lambda-api-deploy-tooling/scripts/lambda-api-deploy/deploy_targets.py verify \
+              --targets "$STATE_DIR/targets.json" \
+              --published "$STATE_DIR/published.json" \
+              --region "$AWS_REGION_INPUT" \
+              --source-code-hash "$SOURCE_CODE_HASH"; then
+            echo "verify=every alias serves the version this run published, with the expected CodeSha256" > "$STATE_DIR/verify.txt"
+          else
+            echo "verify=FAILED, see the job log" > "$STATE_DIR/verify.txt"
+            exit 1
+          fi
+
       - name: Smoke check
         if: steps.values.outputs.smoke-url != '' && steps.presence.outputs.any-present == 'true'
         env:
@@ -407,6 +441,7 @@ jobs:
           OBJECT_VERSION: ${{ inputs.s3-object-version }}
           SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
           SKIPPED: ${{ steps.values.outputs.skipped }}
+          REQUIRE_DEPLOY: ${{ inputs.require-deploy }}
           SKIPPED_FUNCTIONS: ${{ steps.presence.outputs.skipped-functions }}
           ANY_PRESENT: ${{ steps.presence.outputs.any-present }}
         run: |
@@ -415,7 +450,11 @@ jobs:
             {
               echo "## Lambda deploy: ${ENVIRONMENT}"
               echo
-              echo "**Deploy skipped: s3-key is empty.** No zip was uploaded upstream, so nothing was published and no alias moved."
+              if [ "$REQUIRE_DEPLOY" = "true" ]; then
+                echo "**Deploy failed: s3-key is empty and require-deploy is true.** No zip was uploaded upstream, so nothing was published and no alias moved."
+              else
+                echo "**Deploy skipped: s3-key is empty.** No zip was uploaded upstream, so nothing was published and no alias moved."
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -452,6 +491,10 @@ jobs:
               | ($published[0][$p.function].version // "") as $v
               | "| `\($p.function)` | `\($p.alias)` | \($p.from) | \(if $m then $m.to elif $v != "" then "\($v) published" else "-" end) | \(if $m then "moved" else "**not moved**" end) |"
             ' "$PLAN"
+            if [ -f "$STATE_DIR/verify.txt" ]; then
+              echo
+              echo "Alias check: $(sed 's/^verify=//' "$STATE_DIR/verify.txt")"
+            fi
             if [ -f "$STATE_DIR/smoke.txt" ]; then
               echo
               echo "Smoke check: $(sed 's/^smoke=//' "$STATE_DIR/smoke.txt")"

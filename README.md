@@ -366,18 +366,30 @@ never cancelled):
    new version with `UpdateAlias`, clearing any weighted routing on it. The first
    alias that fails stops the job; the error names the aliases already moved and
    those that were not.
-4. With `smoke-url` set, requests `smoke-url` + `smoke-path` until it answers 2xx,
+4. Reads every alias back with `GetAlias`, then the `CodeSha256` of the version
+   it points at with `GetFunctionConfiguration`. The job fails unless every
+   alias is on the version this run published and that version's `CodeSha256`
+   equals `source-code-hash` (or, without it, the hash read at publish time). A
+   green run means the aliases serve the published zip.
+5. With `smoke-url` set, requests `smoke-url` + `smoke-path` until it answers 2xx,
    `smoke-attempts` times five seconds apart. A failure here fails the job, but
    the aliases have already moved.
-5. Writes a job summary, on failure too: every alias with its version before and
-   after, whether it moved, and an `aws lambda update-alias` rollback command for
-   each alias that did.
+6. Writes a job summary, on failure too: every alias with its version before and
+   after, whether it moved, the alias check, and an `aws lambda update-alias`
+   rollback command for each alias that did.
 
 When none of the target functions exist yet, the job succeeds with a notice per
 function: nothing is published, no alias moves, and the smoke check is skipped.
 `deployed-functions` is then `[]` and `skipped-functions` lists them all, so a
 caller needs no gate on `LAMBDA_DEPLOY_TARGETS` for a first deploy that runs
 before the apply. Functions that exist are deployed exactly as before.
+
+With `require-deploy: true` a run that would publish nothing fails instead: an
+empty `s3-key` fails in the first step, and any target function that does not
+exist fails the lookup before anything is published or moved. Turn it on once
+the functions exist, so a stale `LAMBDA_DEPLOY_TARGETS` or a zip job that
+skipped its upload goes red rather than green with nothing deployed. The
+default, `false`, keeps the skips described here.
 
 When `s3-key` is empty the job skips the deploy: it writes a skip line to the
 job summary, sets `skipped` to `true`, and succeeds without assuming the role or
@@ -407,6 +419,7 @@ Inputs:
 | `smoke-url` / `smoke-url-variable` | empty / empty | base URL checked after the aliases move; literal value, else the environment variable named, for example `API_URL`; both empty skips the check |
 | `smoke-path` | `/health` | appended to `smoke-url` |
 | `smoke-attempts` | `6` | tries, five seconds apart |
+| `require-deploy` | `false` | `true` fails the job on an empty `s3-key` or a target function that does not exist, instead of skipping with a notice |
 | `runner` | `ubuntu-24.04` | |
 
 Outputs:
@@ -467,7 +480,7 @@ The deploy role needs, for every function in `deploy-targets`:
 | Action | Resource |
 | --- | --- |
 | `lambda:UpdateFunctionCode`, `lambda:PublishVersion`, `lambda:GetFunction`, `lambda:GetFunctionConfiguration` | `arn:aws:lambda:<region>:<account>:function:<function_name>` and `...:function:<function_name>:*` (the published version is read by qualifier) |
-| `lambda:UpdateAlias`, `lambda:GetAlias` | `arn:aws:lambda:<region>:<account>:function:<function_name>:<alias>` |
+| `lambda:UpdateAlias`, `lambda:GetAlias` | `arn:aws:lambda:<region>:<account>:function:<function_name>:<alias>`; the alias check after the move reads each alias again with `GetAlias` and its version with `GetFunctionConfiguration`, both already granted here |
 | `s3:GetObject` | `arn:aws:s3:::<bucket>/<key-prefix>/<artifact-name>/*` |
 | `s3:GetObjectVersion` | the same, when `s3-object-version` is passed |
 | `kms:Decrypt` | the bucket's key, on an SSE-KMS bucket |
