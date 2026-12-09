@@ -18,6 +18,7 @@ ACCESS_DENIED = (
     "An error occurred (AccessDeniedException) when calling the GetFunction operation:"
     " User is not authorized to perform: lambda:GetFunction"
 )
+THROTTLED = "An error occurred (ThrottlingException) when calling the GetFunction operation: Rate exceeded"
 
 
 class FakeAws:
@@ -48,29 +49,36 @@ class FakeAws:
         return subprocess.CompletedProcess(arguments, code, stdout=function if code == 0 else "", stderr=stderr)
 
 
-class FunctionExistsTests(unittest.TestCase):
-    """function_exists."""
+class LookupFunctionTests(unittest.TestCase):
+    """lookup_function."""
 
     def test_present_function(self) -> None:
-        """It is True when GetFunction succeeds, and calls GetFunction in the given region."""
+        """It is present when GetFunction succeeds, and calls GetFunction in the given region."""
         fake = FakeAws({"app-api": (0, "")})
-        self.assertTrue(subject.function_exists("app-api", "us-west-2", fake))
+        self.assertEqual(subject.lookup_function("app-api", "us-west-2", fake)[0], "present")
         self.assertEqual(fake.calls[0][:3], ["aws", "lambda", "get-function"])
         self.assertIn("us-west-2", fake.calls[0])
 
     def test_absent_function(self) -> None:
-        """It is False when Lambda answers ResourceNotFoundException."""
-        self.assertFalse(subject.function_exists("app-api", "us-west-2", FakeAws({"app-api": (254, NOT_FOUND)})))
+        """It is absent when Lambda answers ResourceNotFoundException."""
+        state, _ = subject.lookup_function("app-api", "us-west-2", FakeAws({"app-api": (254, NOT_FOUND)}))
+        self.assertEqual(state, "absent")
+
+    def test_denied_function(self) -> None:
+        """It is denied when Lambda answers AccessDeniedException, with the error line."""
+        state, detail = subject.lookup_function("app-api", "us-west-2", FakeAws({"app-api": (254, ACCESS_DENIED)}))
+        self.assertEqual(state, "denied")
+        self.assertIn("AccessDeniedException", detail)
 
     def test_other_errors_fail(self) -> None:
         """It raises on any other error, naming the function and the error."""
-        with self.assertRaisesRegex(subject.PresenceError, "app-api.*AccessDeniedException"):
-            subject.function_exists("app-api", "us-west-2", FakeAws({"app-api": (254, ACCESS_DENIED)}))
+        with self.assertRaisesRegex(subject.PresenceError, "app-api.*ThrottlingException"):
+            subject.lookup_function("app-api", "us-west-2", FakeAws({"app-api": (254, THROTTLED)}))
 
     def test_a_failure_with_no_stderr_fails(self) -> None:
         """It raises with the exit code when the CLI fails silently."""
         with self.assertRaisesRegex(subject.PresenceError, "exit code 255"):
-            subject.function_exists("app-api", "us-west-2", FakeAws({"app-api": (255, "")}))
+            subject.lookup_function("app-api", "us-west-2", FakeAws({"app-api": (255, "")}))
 
 
 class PlanPresenceTests(unittest.TestCase):
@@ -104,10 +112,33 @@ class PlanPresenceTests(unittest.TestCase):
         self.assertIn("None of the target functions", notices[2])
 
     def test_an_error_stops_the_plan(self) -> None:
-        """It raises on the first lookup that fails for another reason."""
+        """It raises on the first lookup that fails for another reason, access denied included by default."""
         fake = FakeAws({"a-api": (254, NOT_FOUND), "a-worker": (254, ACCESS_DENIED)})
-        with self.assertRaises(subject.PresenceError):
+        with self.assertRaisesRegex(subject.PresenceError, "Could not check whether a-worker exists"):
             subject.plan_presence(["a-api", "a-worker"], "us-west-2", fake)
+
+    def test_allow_unprovisioned_skips_denied_functions(self) -> None:
+        """With allow_unprovisioned it skips denied functions as not provisioned, with their own notice."""
+        fake = FakeAws({"a-api": (254, ACCESS_DENIED), "a-worker": (254, NOT_FOUND)})
+        plan = subject.plan_presence(["a-api", "a-worker"], "us-west-2", fake, allow_unprovisioned=True)
+        self.assertEqual(plan.outputs()["skipped-functions"], '["a-api","a-worker"]')
+        self.assertEqual(plan.outputs()["any-present"], "false")
+        notices = plan.notices("us-west-2", "production")
+        self.assertIn("AccessDeniedException", notices[0])
+        self.assertIn("does not exist", notices[1])
+
+    def test_allow_unprovisioned_still_fails_a_role_that_reads_a_sibling(self) -> None:
+        """It fails when one target is denied while another can be read: the role is broken."""
+        fake = FakeAws({"a-api": (0, ""), "a-worker": (254, ACCESS_DENIED)})
+        with self.assertRaisesRegex(subject.PresenceError, "refused GetFunction on a-worker but can read a-api"):
+            subject.plan_presence(["a-api", "a-worker"], "us-west-2", fake, allow_unprovisioned=True)
+
+    def test_allow_unprovisioned_still_fails_other_errors(self) -> None:
+        """It still raises on errors other than not found and access denied."""
+        with self.assertRaises(subject.PresenceError):
+            subject.plan_presence(
+                ["a-api"], "us-west-2", FakeAws({"a-api": (254, THROTTLED)}), allow_unprovisioned=True
+            )
 
 
 class PresenceCommandTests(unittest.TestCase):
@@ -188,6 +219,27 @@ class PresenceCommandTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads((scratch / "targets.json").read_text()), targets)
         self.assertFalse((scratch / "output").exists())
+
+    def test_allow_unprovisioned_passes_on_access_denied(self) -> None:
+        """With --allow-unprovisioned a denied lookup is a notice and a green, empty plan."""
+        code, scratch, stdout = self.run_command(
+            {"a-api": ["live"]}, FakeAws({"a-api": (254, ACCESS_DENIED)}), "--allow-unprovisioned"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads((scratch / "targets.json").read_text()), {})
+        self.assertIn("any-present=false", (scratch / "output").read_text().splitlines())
+        self.assertIn("::notice::The deploy role may not read function a-api", stdout)
+
+    def test_allow_unprovisioned_overrides_require_deploy_for_unprovisioned_targets(self) -> None:
+        """With both switches a missing function is skipped with a notice, not failed."""
+        code, scratch, _ = self.run_command(
+            {"a-api": ["live"], "a-worker": ["live"]},
+            FakeAws({"a-api": (0, ""), "a-worker": (254, NOT_FOUND)}),
+            "--require-deploy",
+            "--allow-unprovisioned",
+        )
+        self.assertEqual(code, 0)
+        self.assertIn('skipped-functions=["a-worker"]', (scratch / "output").read_text().splitlines())
 
     def test_require_deploy_passes_when_every_function_exists(self) -> None:
         """With --require-deploy it behaves as before when nothing is skipped."""

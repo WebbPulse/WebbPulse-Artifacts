@@ -380,16 +380,32 @@ never cancelled):
 
 When none of the target functions exist yet, the job succeeds with a notice per
 function: nothing is published, no alias moves, and the smoke check is skipped.
-`deployed-functions` is then `[]` and `skipped-functions` lists them all, so a
-caller needs no gate on `LAMBDA_DEPLOY_TARGETS` for a first deploy that runs
-before the apply. Functions that exist are deployed exactly as before.
+`deployed-functions` is then `[]` and `skipped-functions` lists them all.
+Functions that exist are deployed exactly as before.
+
+That does not cover a product's very first deploy, which runs before the
+Terraform apply that creates the functions, their `deploy_targets` output and
+the deploy policy. By default it fails: `LAMBDA_DEPLOY_TARGETS` is not set yet,
+and before the production apply attaches the deploy policy, `GetFunction`
+answers `AccessDeniedException` rather than `ResourceNotFoundException`. A
+caller cannot gate itself on the variable, because `if: vars.X` in the calling
+job does not see Environment variables. Set `allow-unprovisioned: true` instead:
+an empty `deploy-targets` with the variable unset, and a target function Lambda
+answers `ResourceNotFoundException` or `AccessDeniedException` for, are then
+skipped with a notice as not provisioned yet, the job succeeds, and `skipped` is
+`true` when nothing was deployed. `AccessDeniedException` still fails when any
+other target can be read, because a role that reads one function and is refused
+another is broken rather than waiting for an apply. The switch never covers an
+empty `s3-key` or a failed publish.
 
 With `require-deploy: true` a run that would publish nothing fails instead: an
 empty `s3-key` fails in the first step, and any target function that does not
 exist fails the lookup before anything is published or moved. Turn it on once
 the functions exist, so a stale `LAMBDA_DEPLOY_TARGETS` or a zip job that
 skipped its upload goes red rather than green with nothing deployed. The
-default, `false`, keeps the skips described here.
+default, `false`, keeps the skips described here. With both switches on, the
+not-provisioned cases above still skip with a notice, and an empty `s3-key`
+still fails.
 
 When `s3-key` is empty the job skips the deploy: it writes a skip line to the
 job summary, sets `skipped` to `true`, and succeeds without assuming the role or
@@ -420,6 +436,7 @@ Inputs:
 | `smoke-path` | `/health` | appended to `smoke-url` |
 | `smoke-attempts` | `6` | tries, five seconds apart |
 | `require-deploy` | `false` | `true` fails the job on an empty `s3-key` or a target function that does not exist, instead of skipping with a notice |
+| `allow-unprovisioned` | `false` | `true` skips with a notice, and succeeds, when the targets variable is unset or a target function answers `ResourceNotFoundException` or `AccessDeniedException` (the latter only while no other target is readable); takes precedence over `require-deploy` for those cases only |
 | `runner` | `ubuntu-24.04` | |
 
 Outputs:
@@ -428,7 +445,7 @@ Outputs:
 | --- | --- |
 | `published-versions` | JSON object of function name to the version this run published |
 | `alias-moves` | JSON list of `{function, alias, from, to}` for every alias this run moved |
-| `skipped` | `true` when `s3-key` was empty and nothing was deployed |
+| `skipped` | `true` when `s3-key` was empty and nothing was deployed; with `allow-unprovisioned`, also when the targets were unset or no target function was provisioned |
 | `deployed-functions` | JSON list of the target functions that exist and that this run deployed to; `[]` when nothing was deployed |
 | `skipped-functions` | JSON list of the target functions skipped because they do not exist yet |
 
