@@ -109,6 +109,10 @@ locals {
       id         = "1029410045"
       sub_prefix = "repo:WebbPulse@185014056/WebbPulse-Portfolio@1029410045"
     }
+    "WebbPulse-Site" = {
+      id         = "1431798864"
+      sub_prefix = "repo:WebbPulse@185014056/WebbPulse-Site@1431798864"
+    }
   }
 
   dependabot_reader_repository_actions = [
