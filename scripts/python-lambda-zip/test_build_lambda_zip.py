@@ -104,6 +104,29 @@ class ImportTargetTests(unittest.TestCase):
         with self.assertRaises(subject.BuildError):
             subject.resolve_import_target("run.sh", "python -m app")
 
+    def test_names_split_on_whitespace_and_drop_repeats(self):
+        """It merges the alias and the list, splitting on any whitespace and keeping first-seen order."""
+        names = subject.import_target_names(["app.api", "app.worker  app.api\napp.jobs", ""])
+        self.assertEqual(names, ["app.api", "app.worker", "app.jobs"])
+
+    def test_resolves_every_listed_target_with_no_callable_check(self):
+        """It imports each listed module and checks no attribute."""
+        self.assertEqual(
+            subject.resolve_import_targets("run.sh", ["app.api", "app.worker"]),
+            [("app.api", None), ("app.worker", None)],
+        )
+
+    def test_with_no_targets_it_falls_back_to_the_handler(self):
+        """It keeps the single dotted-handler target when no names are given."""
+        self.assertEqual(subject.resolve_import_targets("app.main.handler", []), [("app.main", "handler")])
+        with self.assertRaisesRegex(subject.BuildError, "import-targets"):
+            subject.resolve_import_targets("run.sh", [])
+
+    def test_rejects_any_malformed_listed_target(self):
+        """It refuses the list when one name is not a dotted module path."""
+        with self.assertRaises(subject.BuildError):
+            subject.resolve_import_targets("run.sh", ["app.api", "-m"])
+
 
 class CheckHandlerTests(unittest.TestCase):
     """check_handler, and that a run.sh from the sources keeps 0755 in the zip."""
@@ -340,6 +363,137 @@ class InstallLeftoverTests(unittest.TestCase):
             with zipfile.ZipFile(result.zip_path) as archive:
                 names = sorted(archive.namelist())
             self.assertEqual(names, ["app/__init__.py", "app/main.py", "bin/start", "uvicorn/__init__.py"])
+
+
+class ZipExecutableTests(unittest.TestCase):
+    """packaged_scripts, check_zip_executables, and the build failing on a script without its execute bit."""
+
+    def build_project(self, base: Path, modes: dict[str, int], extra: list[str] | None = None) -> "subject.BuildResult":
+        """Build a CarModPicker-shaped project with run.sh and run_worker.sh beside app/.
+
+        Args:
+            base: A directory the project and output are created under.
+            modes: Permission bits for files in the project, by project-relative path.
+            extra: Further build arguments.
+
+        Returns:
+            The build result.
+        """
+        project = base / "backend"
+        make_tree(
+            project,
+            {
+                "requirements.txt": b"",
+                "run.sh": b"#!/bin/sh\nexec python -m app.api\n",
+                "run_worker.sh": b"#!/bin/sh\nexec python -m app.worker\n",
+                "app/__init__.py": b"",
+                "app/api.py": b"",
+                "app/worker.py": b"",
+                "app/migrate.sh": b"#!/bin/sh\n",
+            },
+        )
+        for name in ("run.sh", "run_worker.sh", "app/migrate.sh"):
+            (project / name).chmod(modes.get(name, 0o755))
+
+        def fake_install(requirements, has_hashes, target, python_version, python_platform, cwd):
+            """Stand in for uv pip install --target.
+
+            Args:
+                requirements: Unused.
+                has_hashes: Unused.
+                target: The package directory.
+                python_version: Unused.
+                python_platform: Unused.
+                cwd: Unused.
+            """
+            make_tree(target, {"dep/__init__.py": b""})
+
+        original = subject.install_dependencies
+        subject.install_dependencies = fake_install
+        try:
+            args = subject.parse_args(
+                [
+                    "build",
+                    "--lockfile", str(project / "requirements.txt"),
+                    "--source", f"{project / 'app'}\n{project / 'run.sh'}\n{project / 'run_worker.sh'}",
+                    "--handler", "run.sh",
+                    "--import-target", "app.api",
+                    "--import-targets", "app.worker",
+                    "--out-dir", str(base / "out"),
+                    "--compile-bytecode", "false",
+                    *(extra or []),
+                ]
+            )
+            return subject.build(args)
+        finally:
+            subject.install_dependencies = original
+
+    def write_zip(self, path: Path, entries: dict[str, int]) -> None:
+        """Write a zip whose entries carry the given modes in their external attributes.
+
+        Args:
+            path: Where the zip is written.
+            entries: Archive names mapped to permission bits.
+        """
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, mode in entries.items():
+                info = zipfile.ZipInfo(name, date_time=subject.ZIP_EPOCH)
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | mode) << 16
+                archive.writestr(info, b"#!/bin/sh\n")
+
+    def test_lists_root_scripts_of_file_and_directory_sources(self):
+        """It takes a .sh source as is and the .sh files directly inside a directory source, not deeper ones."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            make_tree(root, {"run.sh": b"", "README": b"", "app/start.sh": b"", "app/tools/deep.sh": b"", "app/main.py": b""})
+            scripts = subject.packaged_scripts([root / "app", root / "run.sh", root / "README"])
+            self.assertEqual(scripts, ["app/start.sh", "run.sh"])
+
+    def test_a_good_build_reports_every_checked_script(self):
+        """It passes when the handler and every root script are 0755 inside the zip."""
+        with tempfile.TemporaryDirectory() as scratch:
+            result = self.build_project(Path(scratch), {})
+            with zipfile.ZipFile(result.zip_path) as archive:
+                modes = {name: archive.getinfo(name).external_attr >> 16 & 0o777 for name in ("run.sh", "run_worker.sh", "app/migrate.sh")}
+            self.assertEqual(modes, {"run.sh": 0o755, "run_worker.sh": 0o755, "app/migrate.sh": 0o755})
+
+    def test_the_build_fails_when_a_worker_script_lacks_the_execute_bit(self):
+        """It fails the build when run_worker.sh, which is not the handler, is packaged as 0644."""
+        with tempfile.TemporaryDirectory() as scratch, self.assertRaisesRegex(subject.BuildError, r"^run_worker\.sh is not executable in the built zip"):
+            self.build_project(Path(scratch), {"run_worker.sh": 0o644})
+
+    def test_the_build_fails_when_a_directory_root_script_lacks_the_execute_bit(self):
+        """It fails the build when a .sh at the root of a directory source is packaged as 0644."""
+        with tempfile.TemporaryDirectory() as scratch, self.assertRaisesRegex(subject.BuildError, r"app/migrate\.sh"):
+            self.build_project(Path(scratch), {"app/migrate.sh": 0o644})
+
+    def test_a_script_removed_by_exclude_patterns_is_not_required(self):
+        """It skips a listed script that exclude-patterns removed from the package."""
+        with tempfile.TemporaryDirectory() as scratch:
+            result = self.build_project(Path(scratch), {"app/migrate.sh": 0o644}, ["--exclude", "app/migrate.sh"])
+            with zipfile.ZipFile(result.zip_path) as archive:
+                self.assertNotIn("app/migrate.sh", archive.namelist())
+
+    def test_reads_the_mode_from_the_zip_not_the_checkout(self):
+        """It fails on a zip entry stored as 0644 whatever the files on disk say."""
+        with tempfile.TemporaryDirectory() as scratch:
+            zip_path = Path(scratch) / "package.zip"
+            self.write_zip(zip_path, {"run.sh": 0o644, "run_worker.sh": 0o755})
+            with self.assertRaisesRegex(subject.BuildError, r"^run\.sh is not executable"):
+                subject.check_zip_executables(zip_path, "run.sh", ["run_worker.sh"])
+            self.write_zip(zip_path, {"run.sh": 0o755, "run_worker.sh": 0o644, "app/start.sh": 0o600})
+            with self.assertRaisesRegex(subject.BuildError, r"^app/start\.sh, run_worker\.sh are not executable"):
+                subject.check_zip_executables(zip_path, "run.sh", ["run_worker.sh", "app/start.sh"])
+
+    def test_a_dotted_handler_checks_only_the_scripts(self):
+        """It requires nothing for a module.attribute handler and fails on a missing handler file."""
+        with tempfile.TemporaryDirectory() as scratch:
+            zip_path = Path(scratch) / "package.zip"
+            self.write_zip(zip_path, {"app/main.py": 0o644})
+            self.assertEqual(subject.check_zip_executables(zip_path, "app.main.handler", ["run_worker.sh"]), [])
+            with self.assertRaisesRegex(subject.BuildError, "not in the built zip"):
+                subject.check_zip_executables(zip_path, "run.sh", [])
 
 
 RUNNING_VERSION = f"{sys.version_info[0]}.{sys.version_info[1]}"
@@ -820,6 +974,54 @@ class ImporttimeTests(unittest.TestCase):
             )
             self.assertNotEqual(subject.importtime(broken), 0)
 
+
+    def test_fails_when_any_listed_target_fails_and_probes_them_all(self):
+        """It imports every target, reports each one, and fails when the worker alone is broken."""
+        with tempfile.TemporaryDirectory() as scratch:
+            stage = Path(scratch) / "package"
+            make_tree(
+                stage,
+                {
+                    "app/__init__.py": b"",
+                    "app/api.py": b"import json\n",
+                    "app/worker.py": b"import json\n",
+                    "app/broken_worker.py": b"import app.does_not_exist\n",
+                },
+            )
+            summary_path = Path(scratch) / "summary.md"
+            os.environ["GITHUB_STEP_SUMMARY"] = str(summary_path)
+            try:
+                good = subject.parse_args(
+                    ["importtime", "--stage-dir", str(stage), "--handler", "run.sh", "--import-targets", "app.api app.worker"]
+                )
+                self.assertEqual(subject.importtime(good), 0)
+                summary = summary_path.read_text()
+                self.assertIn("Import time for `app.api`", summary)
+                self.assertIn("Import time for `app.worker`", summary)
+                summary_path.unlink()
+                broken = subject.parse_args(
+                    [
+                        "importtime", "--stage-dir", str(stage), "--handler", "run.sh",
+                        "--import-target", "app.broken_worker", "--import-targets", "app.api",
+                    ]
+                )
+                self.assertNotEqual(subject.importtime(broken), 0)
+                summary = summary_path.read_text()
+            finally:
+                del os.environ["GITHUB_STEP_SUMMARY"]
+            self.assertIn("Import time for `app.broken_worker`", summary)
+            self.assertIn("Importing the module failed", summary)
+            self.assertIn("Import time for `app.api`", summary)
+
+    def test_an_empty_alias_and_list_keep_the_dotted_handler_check(self):
+        """It still imports the handler's module and checks the attribute when both inputs are empty."""
+        with tempfile.TemporaryDirectory() as scratch:
+            stage = Path(scratch)
+            make_tree(stage, {"app/__init__.py": b"", "app/main.py": b"handler = 1\n"})
+            args = subject.parse_args(
+                ["importtime", "--stage-dir", str(stage), "--handler", "app.main.handler", "--import-target", "", "--import-targets", ""]
+            )
+            self.assertNotEqual(subject.importtime(args), 0)
 
 if __name__ == "__main__":
     unittest.main()

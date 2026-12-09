@@ -336,8 +336,38 @@ def resolve_import_target(handler: str, import_target: str) -> tuple[str, str | 
             raise BuildError(f"import-target {import_target!r} must be a dotted module path, like app.domains.public.entrypoint.")
         return import_target, None
     if is_file_handler(handler):
-        raise BuildError(f"handler {handler!r} is a file, so import-target must name the module to import.")
+        raise BuildError(f"handler {handler!r} is a file, so import-targets must name the modules to import.")
     return split_handler(handler)
+
+
+def import_target_names(values: list[str]) -> list[str]:
+    """Split import-target and import-targets values into distinct module names.
+
+    Args:
+        values: Raw argument values, each holding zero or more whitespace-separated names.
+
+    Returns:
+        Every name, in first-seen order, without repeats.
+    """
+    return list(dict.fromkeys(name for value in values for name in value.split()))
+
+
+def resolve_import_targets(handler: str, names: list[str]) -> list[tuple[str, str | None]]:
+    """Decide every module the import smoke imports.
+
+    Args:
+        handler: The Lambda handler setting.
+        names: Dotted module paths, or none to derive the one target from a module.attribute handler.
+
+    Returns:
+        Pairs of the module to import and the attribute that must be callable on it or None.
+
+    Raises:
+        BuildError: A name is malformed, or there are none and the handler is a file.
+    """
+    if not names:
+        return [resolve_import_target(handler, "")]
+    return [resolve_import_target(handler, name) for name in names]
 
 
 def lockfile_kind(lockfile: Path) -> str:
@@ -866,6 +896,60 @@ def check_handler(stage: Path, handler: str) -> None:
         raise BuildError(f"handler file {handler} is not executable. Commit it with mode 0755 (git update-index --chmod=+x).")
 
 
+def packaged_scripts(sources: list[Path]) -> list[str]:
+    """List the archive names of the shell scripts at the root of each source path.
+
+    A source that is itself a .sh file lands at the package root; a directory source
+    contributes the .sh files directly inside it.
+
+    Args:
+        sources: The source paths copied into the package.
+
+    Returns:
+        Archive names such as run.sh or app/start.sh, sorted and without repeats.
+    """
+    names: set[str] = set()
+    for source in sources:
+        if source.is_dir():
+            names.update(f"{source.name}/{script.name}" for script in source.glob("*.sh") if script.is_file())
+        elif source.suffix == ".sh":
+            names.add(source.name)
+    return sorted(names)
+
+
+def check_zip_executables(zip_path: Path, handler: str, scripts: list[str]) -> list[str]:
+    """Confirm the handler file and every packaged script carry an execute bit inside the zip.
+
+    The modes are read from the zip entries' external attributes, so this checks the
+    artifact Lambda runs rather than the checkout it was built from.
+
+    Args:
+        zip_path: The built zip.
+        handler: The Lambda handler setting. A module.attribute handler adds nothing.
+        scripts: Archive names of scripts to check when present; a script removed by
+            exclude-patterns is skipped.
+
+    Returns:
+        The archive names that were checked, sorted.
+
+    Raises:
+        BuildError: The handler file is not in the zip, or a checked entry lacks an execute bit.
+    """
+    required = handler if is_file_handler(handler) else None
+    with zipfile.ZipFile(zip_path) as archive:
+        entries = {info.filename: info for info in archive.infolist()}
+    if required is not None and required not in entries:
+        raise BuildError(f"handler file {required} is not in the built zip.")
+    checked = sorted({name for name in [*scripts, required] if name is not None and name in entries})
+    missing_bit = [name for name in checked if not (entries[name].external_attr >> 16) & EXECUTE_BITS]
+    if missing_bit:
+        raise BuildError(
+            f"{', '.join(missing_bit)} {'is' if len(missing_bit) == 1 else 'are'} not executable in the built zip. "
+            "Commit each with mode 0755 (git update-index --chmod=+x)."
+        )
+    return checked
+
+
 def largest_top_level(stage: Path, count: int = 8) -> list[tuple[str, int]]:
     """Rank the package's top-level entries by size.
 
@@ -924,9 +1008,10 @@ def build(args: argparse.Namespace) -> BuildResult:
     removed = remove_install_leftovers(stage)
     copy_sources(sources, stage)
     check_handler(stage, args.handler)
-    if args.import_target:
-        module, _ = resolve_import_target(args.handler, args.import_target)
-        check_module_source(stage, module)
+    names = import_target_names(args.import_targets)
+    if names:
+        for module, _ in resolve_import_targets(args.handler, names):
+            check_module_source(stage, module)
     removed += strip_tree(stage, keep_aws_sdk, expand_lines(args.exclude))
     bytecode_files = compile_bytecode(stage, args.compile_python, args.python_version) if args.compile_bytecode == "true" else 0
 
@@ -935,6 +1020,7 @@ def build(args: argparse.Namespace) -> BuildResult:
         raise BuildError("the package is empty.")
     zip_path = out_dir / "package.zip"
     content_hash, unzipped = write_deterministic_zip(files, zip_path)
+    executables = check_zip_executables(zip_path, args.handler, packaged_scripts(sources))
 
     limit = int(args.max_unzipped_mb * MEBIBYTE)
     if unzipped > limit:
@@ -956,6 +1042,7 @@ def build(args: argparse.Namespace) -> BuildResult:
         bytecode_files=bytecode_files,
     )
     print(f"Stripped {len(removed)} paths. AWS SDK {'kept' if keep_aws_sdk else 'stripped'}. Compiled {bytecode_files} bytecode files.")
+    print(f"Executable in the zip: {', '.join(executables) if executables else 'no scripts to check'}.")
     return result
 
 
@@ -1012,43 +1099,39 @@ def import_env(values: list[str]) -> dict[str, str]:
     return env
 
 
-def importtime(args: argparse.Namespace) -> int:
-    """Import the target module under -X importtime and write the slowest imports to the job summary.
+def probe_import(module: str, attribute: str | None, handler: str, python: str, env: dict[str, str], top: int) -> int:
+    """Import one module under -X importtime and write the slowest imports to the job summary.
 
     Args:
-        args: Parsed importtime arguments.
+        module: The dotted module to import.
+        attribute: An attribute that must be callable on the module, or None.
+        handler: The Lambda handler setting, named in the failure message.
+        python: The interpreter to run the probe with.
+        env: The probe's environment.
+        top: How many imports the summary lists.
 
     Returns:
-        The probe's exit code, zero when the module imported and, for a module.attribute
-        handler with no import target, the attribute is callable.
-
-    Raises:
-        BuildError: The handler, the import target or an import-env line is malformed.
+        The probe's exit code, zero when the module imported and the attribute, if any, is callable.
     """
-    module, attribute = resolve_import_target(args.handler, args.import_target)
-    stage = Path(args.stage_dir).resolve()
     probe = f"import {module} as module\n"
     if attribute is not None:
         probe += (
             "import sys\n"
             f"target = getattr(module, {attribute!r}, None)\n"
             "if target is None or not callable(target):\n"
-            f"    sys.exit('handler {args.handler} is missing or not callable')\n"
+            f"    sys.exit('handler {handler} is missing or not callable')\n"
         )
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("PYTHON", "VIRTUAL_ENV"))}
-    env.update(import_env(args.env))
-    env["PYTHONPATH"] = str(stage)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
     completed = subprocess.run(
-        [args.python, "-X", "importtime", "-c", probe],
+        [python, "-X", "importtime", "-c", probe],
         cwd=tempfile.gettempdir(),
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     rows = parse_importtime(completed.stderr)
     other_stderr = "\n".join(line for line in completed.stderr.splitlines() if not IMPORTTIME_LINE.match(line))
-    summary = render_summary(module, rows, args.top, completed.returncode, other_stderr)
+    summary = render_summary(module, rows, top, completed.returncode, other_stderr)
     print(summary)
     target = os.environ.get("GITHUB_STEP_SUMMARY")
     if target:
@@ -1056,7 +1139,38 @@ def importtime(args: argparse.Namespace) -> int:
             handle.write(summary + "\n")
     if completed.returncode != 0:
         print(other_stderr, file=sys.stderr)
-        return completed.returncode
+    return completed.returncode
+
+
+def importtime(args: argparse.Namespace) -> int:
+    """Import every target module under -X importtime and write the slowest imports to the job summary.
+
+    Every target is probed even after one fails, so a single run reports all broken entrypoints.
+
+    Args:
+        args: Parsed importtime arguments.
+
+    Returns:
+        Zero when every module imported and, for a module.attribute handler with no import
+        targets, the attribute is callable; otherwise the first failing probe's exit code.
+
+    Raises:
+        BuildError: The handler, an import target or an import-env line is malformed.
+    """
+    targets = resolve_import_targets(args.handler, import_target_names(args.import_targets))
+    stage = Path(args.stage_dir).resolve()
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("PYTHON", "VIRTUAL_ENV"))}
+    env.update(import_env(args.env))
+    env["PYTHONPATH"] = str(stage)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    failures: list[tuple[str, int]] = []
+    for module, attribute in targets:
+        returncode = probe_import(module, attribute, args.handler, args.python, env, args.top)
+        if returncode != 0:
+            failures.append((module, returncode))
+    if failures:
+        print(f"::error::{len(failures)} of {len(targets)} import targets failed: {', '.join(module for module, _ in failures)}.", file=sys.stderr)
+        return failures[0][1]
     return 0
 
 
@@ -1101,7 +1215,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     build_parser.add_argument("--lockfile", required=True)
     build_parser.add_argument("--source", action="append", required=True)
     build_parser.add_argument("--handler", required=True)
-    build_parser.add_argument("--import-target", default="")
+    build_parser.add_argument("--import-target", "--import-targets", dest="import_targets", action="append", default=[])
     build_parser.add_argument("--out-dir", required=True)
     build_parser.add_argument("--python-version", default="3.13")
     build_parser.add_argument("--python-platform", default="aarch64-manylinux_2_28")
@@ -1116,7 +1230,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     importtime_parser = commands.add_parser("importtime")
     importtime_parser.add_argument("--stage-dir", required=True)
     importtime_parser.add_argument("--handler", required=True)
-    importtime_parser.add_argument("--import-target", default="")
+    importtime_parser.add_argument("--import-target", "--import-targets", dest="import_targets", action="append", default=[])
     importtime_parser.add_argument("--python", default=sys.executable)
     importtime_parser.add_argument("--top", type=int, default=25)
     importtime_parser.add_argument("--env", action="append", default=[])
