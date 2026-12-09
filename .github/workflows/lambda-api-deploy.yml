@@ -103,6 +103,7 @@ jobs:
   deploy:
     name: Deploy to ${{ inputs.environment }}
     runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
     environment: ${{ inputs.environment }}
     concurrency:
       group: lambda-api-deploy-${{ inputs.environment }}
