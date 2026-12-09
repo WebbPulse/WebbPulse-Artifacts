@@ -18,11 +18,25 @@ on:
         type: string
         required: true
       handler:
-        description: "Lambda handler. Either a file in the package such as run.sh, which must be executable (mode 0755), for the Lambda Web Adapter pattern; or a dotted module.attribute handler, whose module must be in the package."
+        description: >-
+          Lambda handler. Either a file in the package such as run.sh, which must be executable (mode 0755)
+          inside the built zip, for the Lambda Web Adapter pattern; or a dotted module.attribute handler,
+          whose module must be in the package. Every other .sh at the root of a source path, such as
+          run_worker.sh, must be executable inside the zip too.
         type: string
         required: true
+      import-targets:
+        description: >-
+          Dotted modules, separated by spaces or newlines, each imported under python -X importtime for
+          the import check, for example app.common.composition.api and app.common.composition.worker. The
+          check fails when any one fails to import. Required, with import-target, when handler is a file.
+          When both are empty and handler is dotted, the handler's module is imported and the attribute
+          must be callable.
+        type: string
+        required: false
+        default: ""
       import-target:
-        description: "Dotted module imported under python -X importtime for the import check, for example app.domains.public.entrypoint. Required when handler is a file. When empty and handler is dotted, the handler's module is imported and the attribute must be callable."
+        description: "Deprecated alias of import-targets, kept for existing callers. Its modules are imported alongside import-targets'."
         type: string
         required: false
         default: ""
@@ -88,7 +102,7 @@ on:
         required: false
         default: true
       import-check:
-        description: "Import import-target under python -X importtime and fail when it cannot be imported."
+        description: "Import every import-targets module under python -X importtime and fail when any cannot be imported."
         type: boolean
         required: false
         default: true
@@ -237,6 +251,7 @@ jobs:
           KEEP_AWS_SDK: ${{ inputs.keep-aws-sdk }}
           HANDLER: ${{ inputs.handler }}
           IMPORT_TARGET: ${{ inputs.import-target }}
+          IMPORT_TARGETS: ${{ inputs.import-targets }}
           IMPORT_CHECK: ${{ inputs.import-check }}
           ROLE_INPUT: ${{ inputs.role-to-assume }}
           ROLE_FROM_VARIABLE: ${{ vars[inputs.role-arn-variable] }}
@@ -261,9 +276,9 @@ jobs:
             auto|true|false) ;;
             *) echo "::error::keep-aws-sdk must be auto, true or false."; exit 1 ;;
           esac
-          if [ "$IMPORT_CHECK" = "true" ] && [ -z "$IMPORT_TARGET" ]; then
+          if [ "$IMPORT_CHECK" = "true" ] && [ -z "${IMPORT_TARGET//[[:space:]]/}${IMPORT_TARGETS//[[:space:]]/}" ]; then
             if [[ "$HANDLER" == */* || "$HANDLER" == *.sh ]] || ! [[ "$HANDLER" =~ ^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$ ]]; then
-              echo "::error::handler '${HANDLER}' is a file, so import-target must name the module to import, or set import-check to false."
+              echo "::error::handler '${HANDLER}' is a file, so import-targets must name the modules to import, or set import-check to false."
               exit 1
             fi
           fi
@@ -406,6 +421,7 @@ jobs:
           SOURCE_PATHS: ${{ inputs.source-paths }}
           HANDLER: ${{ inputs.handler }}
           IMPORT_TARGET: ${{ inputs.import-target }}
+          IMPORT_TARGETS: ${{ inputs.import-targets }}
           PYTHON_VERSION: ${{ inputs.python-version }}
           PYTHON_PLATFORM: ${{ inputs.python-platform }}
           MAX_UNZIPPED_MB: ${{ inputs.max-unzipped-mb }}
@@ -419,7 +435,8 @@ jobs:
           "$PYTHON" .lambda-zip-tooling/scripts/python-lambda-zip/build_lambda_zip.py build \
             --lockfile "$LOCKFILE" \
             --handler "$HANDLER" \
-            --import-target "$IMPORT_TARGET" \
+            "--import-target=${IMPORT_TARGET}" \
+            "--import-targets=${IMPORT_TARGETS}" \
             --out-dir "$RUNNER_TEMP/lambda-zip" \
             --python-version "$PYTHON_VERSION" \
             --python-platform "$PYTHON_PLATFORM" \
@@ -432,12 +449,13 @@ jobs:
             "--export-arg=${UV_EXPORT_ARGS}" \
             "--exclude=${EXCLUDE_PATTERNS}"
 
-      - name: Import the target under importtime
+      - name: Import every target under importtime
         if: inputs.import-check
         env:
           PYTHON: ${{ steps.python.outputs.python-path }}
           HANDLER: ${{ inputs.handler }}
           IMPORT_TARGET: ${{ inputs.import-target }}
+          IMPORT_TARGETS: ${{ inputs.import-targets }}
           STAGE_DIR: ${{ steps.build.outputs.stage-dir }}
           IMPORTTIME_TOP: ${{ inputs.importtime-top }}
           IMPORT_ENV: ${{ inputs.import-env }}
@@ -446,7 +464,8 @@ jobs:
           "$PYTHON" .lambda-zip-tooling/scripts/python-lambda-zip/build_lambda_zip.py importtime \
             --stage-dir "$STAGE_DIR" \
             --handler "$HANDLER" \
-            --import-target "$IMPORT_TARGET" \
+            "--import-target=${IMPORT_TARGET}" \
+            "--import-targets=${IMPORT_TARGETS}" \
             --python "$PYTHON" \
             --top "$IMPORTTIME_TOP" \
             "--env=${IMPORT_ENV}"

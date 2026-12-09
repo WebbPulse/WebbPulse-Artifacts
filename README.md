@@ -124,8 +124,8 @@ GitHub Environment:
    Lower it only for an older runtime on Amazon Linux 2 (glibc 2.26).
 3. Copies each source path in under its basename (see Source paths below), checks the handler is there
    (a handler file such as `run.sh` must be a regular file with an execute bit;
-   a dotted handler's module must exist), checks `import-target`'s module is
-   there, and strips `__pycache__`, bytecode, `tests`/`test` directories below
+   a dotted handler's module must exist), checks every `import-targets` module
+   is there, and strips `__pycache__`, bytecode, `tests`/`test` directories below
    the package root, any `exclude-patterns`, and `boto3`, `botocore` and
    `s3transfer` unless the project declares `boto3` or `botocore` itself.
 4. Compiles every module to `__pycache__/*.pyc` with the job's interpreter,
@@ -142,11 +142,16 @@ GitHub Environment:
 6. Writes a deterministic zip: entries sorted, every timestamp 1980-01-01, modes
    reduced to 0644 or 0755 (any execute bit in the checkout gives 0755, so a
    committed `run.sh` stays executable in Lambda). The content hash is a sha256 over the sorted paths,
-   modes and file digests, so it is stable across runs and machines.
-7. Imports `import-target` under `python -X importtime`, fails if it cannot be
-   imported, and writes the slowest imports to the job summary. With no
-   `import-target` and a dotted handler, it imports the handler's module and
-   also fails if the attribute is not callable.
+   modes and file digests, so it is stable across runs and machines. It then
+   reads the built zip back and fails unless a file handler, and every `*.sh`
+   at the root of a source path (a `backend/run_worker.sh` entry, or
+   `app/*.sh` for a `backend/app` entry), carries an execute bit in its zip
+   entry. A script that `exclude-patterns` removed is not required.
+7. Imports each `import-targets` module under `python -X importtime`, fails if
+   any cannot be imported, and writes the slowest imports of each to the job
+   summary. Every target is probed even after one fails, so one run names every
+   broken entrypoint. With no targets and a dotted handler, it imports the
+   handler's module and also fails if the attribute is not callable.
 8. Uploads to `<key-prefix>/<artifact-name>/<content-hash>.zip` with
    `If-None-Match: *`, skipping the upload when the key already exists. The
    upload is skipped altogether when `upload` is `false`, or when no bucket is
@@ -166,7 +171,8 @@ Inputs:
 | `artifact-name` | required | key segment, for example `standupless-workspaces` |
 | `source-paths` | required | one per line, relative to the repository root; `backend/app` lands as `app/` |
 | `handler` | required | a file in the package, for example `run.sh` for the Lambda Web Adapter, which must be executable; or `module.attribute` |
-| `import-target` | empty | dotted module for the import check, for example `app.domains.public.entrypoint`; required with a file handler unless `import-check` is `false` |
+| `import-targets` | empty | dotted modules for the import check, separated by spaces or newlines, for example `app.common.composition.api app.common.composition.worker`; list every entrypoint the zip serves; required with a file handler unless `import-check` is `false` |
+| `import-target` | empty | deprecated alias of `import-targets`, kept for existing callers; its modules are checked alongside `import-targets`' |
 | `lockfile` | `backend/uv.lock` | a `uv.lock` with `pyproject.toml` beside it, or a requirements `.txt` |
 | `python-version` | `3.13` | |
 | `python-platform` | `aarch64-manylinux_2_28` | uv target platform; see step 2 for why 2_28 |
@@ -241,7 +247,7 @@ or S3 answers a missing key with 403.
 
 Each `source-paths` entry is copied to the zip root under its own basename,
 whatever directories it sits in: `backend/run.sh` becomes `run.sh`, and
-`backend/app` becomes `app/`. The handler and `import-target` are written
+`backend/app` becomes `app/`. The handler and `import-targets` are written
 against that flattened layout (`run.sh`, `app.domains.workspaces.entrypoint`),
 not the repository's. Two entries with the same basename, such as
 `backend/app` and `worker/app`, fail the build rather than merge.
@@ -289,7 +295,7 @@ jobs:
         backend/app
         backend/run.sh
       handler: run.sh
-      import-target: app.domains.workspaces.entrypoint
+      import-targets: app.domains.workspaces.entrypoint
       lockfile: backend/uv.lock
       upgrade-packages: webbpulse
 
@@ -325,7 +331,7 @@ CodeArtifact:
 python3 scripts/python-lambda-zip/build_lambda_zip.py build \
   --lockfile backend/uv.lock --source backend/app \
   --source backend/run.sh --handler run.sh \
-  --import-target app.domains.workspaces.entrypoint --out-dir /tmp/lambda-zip
+  --import-targets app.domains.workspaces.entrypoint --out-dir /tmp/lambda-zip
 python3 -m unittest discover -s scripts/python-lambda-zip
 python3 -m unittest discover -s scripts/lambda-api-deploy
 ```
@@ -429,7 +435,7 @@ jobs:
         backend/app
         backend/run.sh
       handler: run.sh
-      import-target: app.domains.workspaces.entrypoint
+      import-targets: app.domains.workspaces.entrypoint
 
   deploy:
     needs: zip
