@@ -69,6 +69,16 @@ on:
         type: string
         required: false
         default: "/health"
+      smoke-invoke-function:
+        description: "A function in deploy-targets whose aliases are invoked directly after they move, with an HTTP API v2 GET event for smoke-invoke-path; each must answer statusCode 200. This tests the version just published even while the HTTP API still routes elsewhere. Empty, the default, skips it. The deploy role needs lambda:InvokeFunction on the aliases."
+        type: string
+        required: false
+        default: ""
+      smoke-invoke-path:
+        description: "Path of the GET event the invoke smoke sends."
+        type: string
+        required: false
+        default: "/health"
       smoke-attempts:
         description: "How many times the smoke check is tried, five seconds apart, before the job fails."
         type: number
@@ -143,6 +153,8 @@ jobs:
           TARGETS_FROM_VARIABLE: ${{ inputs.deploy-targets-variable != '' && vars[inputs.deploy-targets-variable] || '' }}
           SMOKE_URL_INPUT: ${{ inputs.smoke-url }}
           SMOKE_URL_FROM_VARIABLE: ${{ inputs.smoke-url-variable != '' && vars[inputs.smoke-url-variable] || '' }}
+          SMOKE_INVOKE_FUNCTION: ${{ inputs.smoke-invoke-function }}
+          SMOKE_INVOKE_PATH: ${{ inputs.smoke-invoke-path }}
           ROLE_INPUT: ${{ inputs.role-to-assume }}
           ROLE_VARIABLE: ${{ inputs.role-arn-variable }}
           ROLE_FROM_VARIABLE: ${{ vars[inputs.role-arn-variable] }}
@@ -197,6 +209,15 @@ jobs:
           BAD_ALIAS=$(jq -r '[.[][] | select(test("^(?!^[0-9]+$)[A-Za-z0-9_-]{1,128}$") | not)] | first // ""' "$STATE_DIR/targets.json")
           if [ -n "$BAD_ALIAS" ]; then
             echo "::error::'${BAD_ALIAS}' is not an alias name. An alias is 1 to 128 letters, digits, hyphens and underscores, and not a number."
+            exit 1
+          fi
+
+          if [ -n "$SMOKE_INVOKE_FUNCTION" ] && ! jq -e --arg function "$SMOKE_INVOKE_FUNCTION" 'has($function)' "$STATE_DIR/targets.json" > /dev/null; then
+            echo "::error::smoke-invoke-function ${SMOKE_INVOKE_FUNCTION} is not one of the deploy targets."
+            exit 1
+          fi
+          if [ -n "$SMOKE_INVOKE_FUNCTION" ] && [[ "$SMOKE_INVOKE_PATH" != /* ]]; then
+            echo "::error::smoke-invoke-path must start with /."
             exit 1
           fi
 
@@ -421,6 +442,30 @@ jobs:
             exit 1
           fi
 
+      - name: Smoke the published alias by invoke
+        if: inputs.smoke-invoke-function != '' && steps.presence.outputs.any-present == 'true'
+        env:
+          SMOKE_INVOKE_FUNCTION: ${{ inputs.smoke-invoke-function }}
+          SMOKE_INVOKE_PATH: ${{ inputs.smoke-invoke-path }}
+          SMOKE_ATTEMPTS: ${{ inputs.smoke-attempts }}
+          ALLOW_UNPROVISIONED: ${{ inputs.allow-unprovisioned }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          EXTRA_ARGS=()
+          if [ "$ALLOW_UNPROVISIONED" = "true" ]; then
+            EXTRA_ARGS+=(--allow-unprovisioned)
+          fi
+          python3 .lambda-api-deploy-tooling/scripts/lambda-api-deploy/deploy_targets.py smoke \
+            --targets "$STATE_DIR/targets.json" \
+            --requested "$STATE_DIR/requested.json" \
+            --function "$SMOKE_INVOKE_FUNCTION" \
+            --path "$SMOKE_INVOKE_PATH" \
+            --region "$AWS_REGION_INPUT" \
+            --attempts "$SMOKE_ATTEMPTS" \
+            --result-out "$STATE_DIR/invoke.txt" \
+            "${EXTRA_ARGS[@]}"
+
       - name: Smoke check
         if: steps.values.outputs.smoke-url != '' && steps.presence.outputs.any-present == 'true'
         env:
@@ -517,6 +562,10 @@ jobs:
             if [ -f "$STATE_DIR/verify.txt" ]; then
               echo
               echo "Alias check: $(sed 's/^verify=//' "$STATE_DIR/verify.txt")"
+            fi
+            if [ -f "$STATE_DIR/invoke.txt" ]; then
+              echo
+              echo "Invoke smoke: $(sed 's/^invoke=//' "$STATE_DIR/invoke.txt")"
             fi
             if [ -f "$STATE_DIR/smoke.txt" ]; then
               echo

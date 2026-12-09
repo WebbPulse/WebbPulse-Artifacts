@@ -371,11 +371,20 @@ never cancelled):
    alias is on the version this run published and that version's `CodeSha256`
    equals `source-code-hash` (or, without it, the hash read at publish time). A
    green run means the aliases serve the published zip.
-5. With `smoke-url` set, requests `smoke-url` + `smoke-path` until it answers 2xx,
+5. With `smoke-invoke-function` set, invokes each alias of that function
+   directly with an HTTP API payload v2 `GET` event for `smoke-invoke-path`, the
+   shape the Lambda Web Adapter accepts, until it answers `statusCode` 200,
+   `smoke-attempts` times five seconds apart. A function error, a response that
+   is not JSON or any other status fails the job, as does `AccessDeniedException`
+   unless `allow-unprovisioned` is on, which skips it with a notice. A function
+   this run skipped as not provisioned is not invoked. This smokes the version
+   just published even while the HTTP API still routes to other functions, as it
+   does before a lambda-api cutover.
+6. With `smoke-url` set, requests `smoke-url` + `smoke-path` until it answers 2xx,
    `smoke-attempts` times five seconds apart. A failure here fails the job, but
    the aliases have already moved.
-6. Writes a job summary, on failure too: every alias with its version before and
-   after, whether it moved, the alias check, and an `aws lambda update-alias`
+7. Writes a job summary, on failure too: every alias with its version before and
+   after, whether it moved, the alias check, the smokes, and an `aws lambda update-alias`
    rollback command for each alias that did.
 
 When none of the target functions exist yet, the job succeeds with a notice per
@@ -437,7 +446,9 @@ Inputs:
 | `role-to-assume` / `role-arn-variable` | empty / `AWS_DEPLOY_ROLE_ARN` | literal role ARN, else the environment variable |
 | `smoke-url` / `smoke-url-variable` | empty / empty | base URL checked after the aliases move; literal value, else the environment variable named, for example `API_URL`; both empty skips the check |
 | `smoke-path` | `/health` | appended to `smoke-url` |
-| `smoke-attempts` | `6` | tries, five seconds apart |
+| `smoke-invoke-function` | empty | a function in `deploy-targets` whose aliases are invoked after the move with a `GET` event and must answer `statusCode` 200; empty skips the invoke smoke |
+| `smoke-invoke-path` | `/health` | path of the invoke smoke's `GET` event, starting with `/` |
+| `smoke-attempts` | `6` | tries of each smoke, five seconds apart |
 | `require-deploy` | `false` | `true` fails the job on an empty `s3-key` or a target function that does not exist, instead of skipping with a notice |
 | `allow-unprovisioned` | `false` | `true` skips with a notice, and succeeds, when the targets variable is unset or a target function answers `ResourceNotFoundException`; takes precedence over `require-deploy` for those cases only. `AccessDeniedException` always fails |
 | `runner` | `ubuntu-24.04` | |
@@ -501,6 +512,7 @@ The deploy role needs, for every function in `deploy-targets`:
 | --- | --- |
 | `lambda:UpdateFunctionCode`, `lambda:PublishVersion`, `lambda:GetFunction`, `lambda:GetFunctionConfiguration` | `arn:aws:lambda:<region>:<account>:function:<function_name>` and `...:function:<function_name>:*` (the published version is read by qualifier) |
 | `lambda:UpdateAlias`, `lambda:GetAlias` | `arn:aws:lambda:<region>:<account>:function:<function_name>:<alias>`; the alias check after the move reads each alias again with `GetAlias` and its version with `GetFunctionConfiguration`, both already granted here |
+| `lambda:InvokeFunction` | `arn:aws:lambda:<region>:<account>:function:<function_name>:<alias>`, only with `smoke-invoke-function`, for that function's aliases. The module's `deploy_policy_json` does not grant it; add it to the deploy role yourself, for example the `module.lambda_api.alias_arn` values through the github-actions-role module's `lambda_image_deploy.invoke_function_arns` |
 | `s3:GetObject` | `arn:aws:s3:::<bucket>/<key-prefix>/<artifact-name>/*` |
 | `s3:GetObjectVersion` | the same, when `s3-object-version` is passed |
 | `kms:Decrypt` | the bucket's key, on an SSE-KMS bucket |
