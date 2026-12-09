@@ -89,6 +89,12 @@ on:
       skipped:
         description: "true when s3-key was empty and nothing was deployed."
         value: ${{ jobs.deploy.outputs.skipped }}
+      deployed-functions:
+        description: "JSON list of the target functions that exist and that this run deployed to. [] when nothing was deployed."
+        value: ${{ jobs.deploy.outputs.deployed-functions }}
+      skipped-functions:
+        description: "JSON list of the target functions skipped because they do not exist yet. Terraform has not created them; the next deploy after the apply ships them."
+        value: ${{ jobs.deploy.outputs.skipped-functions }}
 
 permissions:
   contents: read
@@ -108,6 +114,8 @@ jobs:
       published-versions: ${{ steps.publish.outputs.published-versions }}
       alias-moves: ${{ steps.aliases.outputs.alias-moves }}
       skipped: ${{ steps.values.outputs.skipped }}
+      deployed-functions: ${{ steps.presence.outputs.deployed-functions || '[]' }}
+      skipped-functions: ${{ steps.presence.outputs.skipped-functions || '[]' }}
     env:
       AWS_REGION_INPUT: ${{ inputs.aws-region }}
     steps:
@@ -188,8 +196,60 @@ jobs:
           role-to-assume: ${{ steps.values.outputs.role }}
           aws-region: ${{ inputs.aws-region }}
 
-      - name: Read the current alias versions
+      - name: Resolve the commit this workflow runs from
+        id: tooling
         if: steps.values.outputs.skipped != 'true'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import urllib.request
+
+          request = urllib.request.Request(
+              os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=webbpulse-lambda-api-deploy-tooling",
+              headers={"Authorization": "bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]},
+          )
+          with urllib.request.urlopen(request) as response:
+              token = json.load(response)["value"]
+          payload = token.split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+          workflow_ref = claims["job_workflow_ref"]
+          sha = claims["job_workflow_sha"]
+          owner, repository = workflow_ref.split("/", 2)[:2]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
+              handle.write(f"repository={owner}/{repository}\n")
+              handle.write(f"sha={sha}\n")
+          print(f"Tooling: {owner}/{repository}@{sha} from {workflow_ref}")
+          PY
+
+      - name: Check out the deploy script
+        if: steps.values.outputs.skipped != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ steps.tooling.outputs.repository }}
+          ref: ${{ steps.tooling.outputs.sha }}
+          path: .lambda-api-deploy-tooling
+          sparse-checkout: scripts/lambda-api-deploy
+          persist-credentials: false
+
+      - name: Skip the functions that do not exist yet
+        id: presence
+        if: steps.values.outputs.skipped != 'true'
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          python3 .lambda-api-deploy-tooling/scripts/lambda-api-deploy/deploy_targets.py presence \
+            --targets "$STATE_DIR/targets.json" \
+            --requested-out "$STATE_DIR/requested.json" \
+            --region "$AWS_REGION_INPUT" \
+            --environment "$ENVIRONMENT"
+
+      - name: Read the current alias versions
+        if: steps.presence.outputs.any-present == 'true'
         run: |
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
@@ -211,7 +271,7 @@ jobs:
 
       - name: Publish a version of each function
         id: publish
-        if: steps.values.outputs.skipped != 'true'
+        if: steps.presence.outputs.any-present == 'true'
         env:
           BUCKET: ${{ inputs.s3-bucket }}
           KEY: ${{ inputs.s3-key }}
@@ -274,7 +334,7 @@ jobs:
 
       - name: Move the aliases
         id: aliases
-        if: steps.values.outputs.skipped != 'true'
+        if: steps.presence.outputs.any-present == 'true'
         run: |
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
@@ -308,7 +368,7 @@ jobs:
           fi
 
       - name: Smoke check
-        if: steps.values.outputs.smoke-url != '' && steps.values.outputs.skipped != 'true'
+        if: steps.values.outputs.smoke-url != '' && steps.presence.outputs.any-present == 'true'
         env:
           SMOKE_URL: ${{ steps.values.outputs.smoke-url }}
           SMOKE_PATH: ${{ inputs.smoke-path }}
@@ -346,6 +406,8 @@ jobs:
           OBJECT_VERSION: ${{ inputs.s3-object-version }}
           SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
           SKIPPED: ${{ steps.values.outputs.skipped }}
+          SKIPPED_FUNCTIONS: ${{ steps.presence.outputs.skipped-functions }}
+          ANY_PRESENT: ${{ steps.presence.outputs.any-present }}
         run: |
           set -uo pipefail
           if [ "$SKIPPED" = "true" ]; then
@@ -371,6 +433,14 @@ jobs:
             if [ -n "$SOURCE_CODE_HASH" ]; then
               echo
               echo "Expected CodeSha256: \`${SOURCE_CODE_HASH}\`"
+            fi
+            if [ -n "$SKIPPED_FUNCTIONS" ] && [ "$SKIPPED_FUNCTIONS" != "[]" ]; then
+              echo
+              echo "**Skipped, not created yet:** $(jq -r 'map("`\(.)`") | join(", ")' <<< "$SKIPPED_FUNCTIONS"). Terraform has not created them; the first deploy after the apply ships them."
+            fi
+            if [ "$ANY_PRESENT" = "false" ]; then
+              echo
+              echo "**Nothing deployed:** none of the target functions exist yet, so nothing was published and no alias moved."
             fi
             echo
             echo "| Function | Alias | Before | After | Status |"
