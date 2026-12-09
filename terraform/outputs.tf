@@ -115,3 +115,8 @@ output "dependabot_reader_role_arn" {
   description = "ARN of the Dependabot CodeArtifact reader role"
   value       = aws_iam_role.dependabot_reader.arn
 }
+
+output "ci_codeartifact_reader_role_arn" {
+  description = "Role every WebbPulse repository's CI assumes through GitHub OIDC to read CodeArtifact when it has no product CI role, set as the org-level CODEARTIFACT_READ_ROLE_ARN Actions variable"
+  value       = aws_iam_role.ci_codeartifact_reader.arn
+}
