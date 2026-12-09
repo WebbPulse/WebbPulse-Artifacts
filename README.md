@@ -384,19 +384,22 @@ function: nothing is published, no alias moves, and the smoke check is skipped.
 Functions that exist are deployed exactly as before.
 
 That does not cover a product's very first deploy, which runs before the
-Terraform apply that creates the functions, their `deploy_targets` output and
-the deploy policy. By default it fails: `LAMBDA_DEPLOY_TARGETS` is not set yet,
-and before the production apply attaches the deploy policy, `GetFunction`
-answers `AccessDeniedException` rather than `ResourceNotFoundException`. A
-caller cannot gate itself on the variable, because `if: vars.X` in the calling
-job does not see Environment variables. Set `allow-unprovisioned: true` instead:
-an empty `deploy-targets` with the variable unset, and a target function Lambda
-answers `ResourceNotFoundException` or `AccessDeniedException` for, are then
-skipped with a notice as not provisioned yet, the job succeeds, and `skipped` is
-`true` when nothing was deployed. `AccessDeniedException` still fails when any
-other target can be read, because a role that reads one function and is refused
-another is broken rather than waiting for an apply. The switch never covers an
-empty `s3-key` or a failed publish.
+Terraform apply that creates the functions and their `deploy_targets` output.
+By default it fails, because `LAMBDA_DEPLOY_TARGETS` is not set yet, and a
+caller cannot gate itself on the variable: `if: vars.X` in the calling job does
+not see Environment variables. Set `allow-unprovisioned: true` instead: an empty
+`deploy-targets` with the variable unset, and a target function Lambda answers
+`ResourceNotFoundException` for, are then skipped with a notice as not
+provisioned yet, the job succeeds, and `skipped` is `true` when nothing was
+deployed. The switch never covers an empty `s3-key` or a failed publish.
+
+`AccessDeniedException` is never treated as not provisioned, whatever the
+switch says: a deploy that cannot read its functions fails, so a permissions
+regression cannot turn every later deploy into a green no-op. A deploy role
+whose policy is attached by the same apply that creates the functions must be
+able to read a function that does not exist yet: grant it `lambda:GetFunction`
+on the planned function ARN before that first deploy, so Lambda answers
+`ResourceNotFoundException`.
 
 With `require-deploy: true` a run that would publish nothing fails instead: an
 empty `s3-key` fails in the first step, and any target function that does not
@@ -436,7 +439,7 @@ Inputs:
 | `smoke-path` | `/health` | appended to `smoke-url` |
 | `smoke-attempts` | `6` | tries, five seconds apart |
 | `require-deploy` | `false` | `true` fails the job on an empty `s3-key` or a target function that does not exist, instead of skipping with a notice |
-| `allow-unprovisioned` | `false` | `true` skips with a notice, and succeeds, when the targets variable is unset or a target function answers `ResourceNotFoundException` or `AccessDeniedException` (the latter only while no other target is readable); takes precedence over `require-deploy` for those cases only |
+| `allow-unprovisioned` | `false` | `true` skips with a notice, and succeeds, when the targets variable is unset or a target function answers `ResourceNotFoundException`; takes precedence over `require-deploy` for those cases only. `AccessDeniedException` always fails |
 | `runner` | `ubuntu-24.04` | |
 
 Outputs:

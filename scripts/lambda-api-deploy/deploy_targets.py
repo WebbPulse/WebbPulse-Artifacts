@@ -11,12 +11,8 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 NOT_FOUND_MARKER = "(ResourceNotFoundException)"
-ACCESS_DENIED_MARKER = "(AccessDeniedException)"
-
-Lookup = Literal["present", "absent", "denied"]
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 
@@ -39,15 +35,10 @@ class Published:
 
 @dataclass(frozen=True)
 class PresencePlan:
-    """Which target functions exist and are deployed, and which are skipped because they are not provisioned yet.
-
-    denied lists the skipped functions the deploy role was refused GetFunction on, which allow-unprovisioned
-    treats as not provisioned yet; the rest of skipped do not exist.
-    """
+    """Which target functions exist and are deployed, and which are skipped because they do not."""
 
     deployed: tuple[str, ...]
     skipped: tuple[str, ...]
-    denied: tuple[str, ...] = ()
 
     def outputs(self) -> dict[str, str]:
         """Render the plan as GitHub step outputs.
@@ -72,11 +63,7 @@ class PresencePlan:
             The notice messages, without the ::notice:: prefix.
         """
         messages = [
-            f"The deploy role may not read function {name} in {region} yet (AccessDeniedException), so the"
-            f" deploy to {environment} skips it as not provisioned. The first deploy after the Terraform apply"
-            " that attaches the deploy policy will ship it."
-            if name in self.denied
-            else f"Function {name} does not exist in {region} yet, so the deploy to {environment} skips it."
+            f"Function {name} does not exist in {region} yet, so the deploy to {environment} skips it."
             " The first deploy after the Terraform apply that creates it will ship it."
             for name in self.skipped
         ]
@@ -100,7 +87,7 @@ def aws_runner(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(list(command), capture_output=True, text=True, check=False)
 
 
-def lookup_function(function: str, region: str, runner: Runner) -> tuple[Lookup, str]:
+def function_exists(function: str, region: str, runner: Runner) -> bool:
     """Look a function up with GetFunction.
 
     Args:
@@ -109,11 +96,10 @@ def lookup_function(function: str, region: str, runner: Runner) -> tuple[Lookup,
         runner: Runs the AWS CLI command.
 
     Returns:
-        present when the function exists, absent when Lambda answers ResourceNotFoundException, or denied
-        when it answers AccessDeniedException, with the last line of the error ("" when present).
+        True when the function exists, False when Lambda answers ResourceNotFoundException.
 
     Raises:
-        PresenceError: The lookup failed for any other reason, such as throttling.
+        PresenceError: The lookup failed for any other reason, such as access denied or throttling.
     """
     result = runner(
         [
@@ -131,74 +117,32 @@ def lookup_function(function: str, region: str, runner: Runner) -> tuple[Lookup,
         ]
     )
     if result.returncode == 0:
-        return "present", ""
-    detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else f"exit code {result.returncode}"
+        return True
     if NOT_FOUND_MARKER in result.stderr:
-        return "absent", detail
-    if ACCESS_DENIED_MARKER in result.stderr:
-        return "denied", detail
-    raise PresenceError(lookup_failure(function, detail))
+        return False
+    detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else f"exit code {result.returncode}"
+    raise PresenceError(f"Could not check whether {function} exists: {detail}. Nothing has been published or moved.")
 
 
-def lookup_failure(function: str, detail: str) -> str:
-    """Word the error for a lookup that could not decide whether a function exists.
-
-    Args:
-        function: The function name.
-        detail: The last line of the AWS CLI error.
-
-    Returns:
-        The error message.
-    """
-    return f"Could not check whether {function} exists: {detail}. Nothing has been published or moved."
-
-
-def plan_presence(
-    functions: Sequence[str],
-    region: str,
-    runner: Runner,
-    *,
-    allow_unprovisioned: bool = False,
-) -> PresencePlan:
-    """Sort the target functions into those that exist and those that are not provisioned yet.
-
-    A function Lambda answers ResourceNotFoundException for is always skipped. One it answers
-    AccessDeniedException for is skipped only with allow_unprovisioned, and only while no target can be
-    read: a role that reads one function but is refused another is broken, not waiting for an apply.
+def plan_presence(functions: Sequence[str], region: str, runner: Runner) -> PresencePlan:
+    """Sort the target functions into those that exist and those that do not yet.
 
     Args:
         functions: The target function names, in deploy order.
         region: The AWS region.
         runner: Runs the AWS CLI command.
-        allow_unprovisioned: Treat AccessDeniedException as a function that is not provisioned yet.
 
     Returns:
         The presence plan.
 
     Raises:
-        PresenceError: A lookup failed for a reason other than the function not existing, or was denied
-            without allow_unprovisioned, or was denied while another target could be read.
+        PresenceError: A lookup failed for a reason other than the function not existing.
     """
     deployed: list[str] = []
     skipped: list[str] = []
-    denied: list[str] = []
     for function in functions:
-        state, detail = lookup_function(function, region, runner)
-        if state == "denied" and not allow_unprovisioned:
-            raise PresenceError(lookup_failure(function, detail))
-        if state == "present":
-            deployed.append(function)
-        else:
-            skipped.append(function)
-        if state == "denied":
-            denied.append(function)
-    if denied and deployed:
-        raise PresenceError(
-            f"The deploy role was refused GetFunction on {', '.join(denied)} but can read"
-            f" {', '.join(deployed)}, so the role is misconfigured rather than not provisioned yet."
-            " Nothing has been published or moved."
-        )
-    return PresencePlan(deployed=tuple(deployed), skipped=tuple(skipped), denied=tuple(denied))
+        (deployed if function_exists(function, region, runner) else skipped).append(function)
+    return PresencePlan(deployed=tuple(deployed), skipped=tuple(skipped))
 
 
 def load_targets(path: Path) -> dict[str, list[str]]:
@@ -248,12 +192,13 @@ def presence(args: argparse.Namespace, runner: Runner) -> PresencePlan:
         The presence plan.
 
     Raises:
-        PresenceError: The targets file is malformed, a lookup failed, or require_deploy is set and a
-            function does not exist while allow_unprovisioned is not.
+        PresenceError: The targets file is malformed, a lookup failed (access denied included, whatever
+            allow_unprovisioned says), or require_deploy is set and a function does not exist while
+            allow_unprovisioned is not.
     """
     targets_path = Path(args.targets)
     targets = load_targets(targets_path)
-    plan = plan_presence(list(targets), args.region, runner, allow_unprovisioned=args.allow_unprovisioned)
+    plan = plan_presence(list(targets), args.region, runner)
     if args.require_deploy and plan.skipped and not args.allow_unprovisioned:
         names = ", ".join(plan.skipped)
         raise PresenceError(

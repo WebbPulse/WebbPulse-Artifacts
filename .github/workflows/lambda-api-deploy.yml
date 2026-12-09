@@ -80,7 +80,7 @@ on:
         required: false
         default: false
       allow-unprovisioned:
-        description: "true lets a first deploy that runs before the Terraform apply succeed with a notice: an empty deploy-targets and unset targets variable, and a target function Lambda answers ResourceNotFoundException or AccessDeniedException for, are skipped as not provisioned yet, even with require-deploy. AccessDeniedException still fails while any other target can be read. Never covers an empty s3-key or a failed publish. false, the default, fails on those as before."
+        description: "true lets a first deploy that runs before the Terraform apply succeed with a notice: an empty deploy-targets and unset targets variable, and a target function Lambda answers ResourceNotFoundException for, are skipped as not provisioned yet, even with require-deploy. AccessDeniedException always fails: grant the deploy role GetFunction on the planned function ARN. Never covers an empty s3-key or a failed publish. false, the default, fails on those as before."
         type: boolean
         required: false
         default: false
