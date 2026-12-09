@@ -128,21 +128,30 @@ GitHub Environment:
    there, and strips `__pycache__`, bytecode, `tests`/`test` directories below
    the package root, any `exclude-patterns`, and `boto3`, `botocore` and
    `s3transfer` unless the project declares `boto3` or `botocore` itself.
-4. Fails when the unzipped size passes `max-unzipped-mb` (200 by default),
-   naming the largest entries.
-5. Writes a deterministic zip: entries sorted, every timestamp 1980-01-01, modes
+4. Compiles every module to `__pycache__/*.pyc` with the job's interpreter,
+   whose major.minor must equal `python-version`, using `compileall
+   --invalidation-mode unchecked-hash`, source paths rewritten to `/var/task`
+   and `PYTHONHASHSEED=0`. `/var/task` is read-only, so without bytecode every
+   cold start compiles every imported module from source. Unchecked-hash pycs
+   are trusted as they are, which the fixed zip timestamps require, and the
+   bytes do not depend on where the build ran. The `.py` files stay for
+   tracebacks; a file that does not compile is reported and imports from
+   source. `compile-bytecode: false` turns this off.
+5. Fails when the unzipped size, bytecode included, passes `max-unzipped-mb`
+   (200 by default), naming the largest entries.
+6. Writes a deterministic zip: entries sorted, every timestamp 1980-01-01, modes
    reduced to 0644 or 0755 (any execute bit in the checkout gives 0755, so a
    committed `run.sh` stays executable in Lambda). The content hash is a sha256 over the sorted paths,
    modes and file digests, so it is stable across runs and machines.
-6. Imports `import-target` under `python -X importtime`, fails if it cannot be
+7. Imports `import-target` under `python -X importtime`, fails if it cannot be
    imported, and writes the slowest imports to the job summary. With no
    `import-target` and a dotted handler, it imports the handler's module and
    also fails if the attribute is not callable.
-7. Uploads to `<key-prefix>/<artifact-name>/<content-hash>.zip` with
+8. Uploads to `<key-prefix>/<artifact-name>/<content-hash>.zip` with
    `If-None-Match: *`, skipping the upload when the key already exists. The
    upload is skipped altogether when `upload` is `false`, or when no bucket is
    set (see Skipping the upload below).
-8. With `seed-bootstrap-key` set and the upload not skipped, copies the zip to
+9. With `seed-bootstrap-key` set and the upload not skipped, copies the zip to
    that key when the object does not exist yet (see Seeding the bootstrap
    object below).
 
@@ -168,6 +177,7 @@ Inputs:
 | `upgrade-packages` | empty | one per line, re-resolved to the newest version first, as the image builds do for `webbpulse`; pass `webbpulse` (see below) |
 | `uv-export-args` | empty | one per line, for example `--extra=lambda` |
 | `exclude-patterns` | empty | fnmatch patterns against package-relative paths |
+| `compile-bytecode` | `true` | ship unchecked-hash `.pyc` files (step 4); `false` ships sources only |
 | `import-check` | `true` | |
 | `import-env` | empty | `KEY=VALUE` lines for the import smoke only |
 | `importtime-top` | `25` | |

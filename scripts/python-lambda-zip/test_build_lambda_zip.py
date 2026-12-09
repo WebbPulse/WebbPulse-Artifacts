@@ -1,7 +1,9 @@
 import hashlib
+import marshal
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -329,6 +331,7 @@ class InstallLeftoverTests(unittest.TestCase):
                         "--source", f"{project / 'app'}\n{project / 'bin'}",
                         "--handler", "app.main.handler",
                         "--out-dir", str(base / "out"),
+                        "--compile-bytecode", "false",
                     ]
                 )
                 result = subject.build(args)
@@ -337,6 +340,143 @@ class InstallLeftoverTests(unittest.TestCase):
             with zipfile.ZipFile(result.zip_path) as archive:
                 names = sorted(archive.namelist())
             self.assertEqual(names, ["app/__init__.py", "app/main.py", "bin/start", "uvicorn/__init__.py"])
+
+
+RUNNING_VERSION = f"{sys.version_info[0]}.{sys.version_info[1]}"
+CACHE_TAG = sys.implementation.cache_tag
+UNCHECKED_HASH_FLAGS = 0b01
+
+
+class BytecodeTests(unittest.TestCase):
+    """Bytecode compilation in build and compile_bytecode."""
+
+    def build_once(self, base: Path, extra: list[str] | None = None) -> "subject.BuildResult":
+        """Build a small package with a faked dependency install.
+
+        Args:
+            base: A directory the project and output are created under.
+            extra: Further build arguments.
+
+        Returns:
+            The build result.
+        """
+        project = base / "backend"
+        make_tree(
+            project,
+            {
+                "requirements.txt": b"",
+                "app/__init__.py": b"",
+                "app/main.py": b"NAMES = frozenset({'alpha', 'beta', 'gamma', 'delta'})\n\ndef handler(event, context):\n    return event in {'a', 'b', 'c'}\n",
+                "app/tests/test_main.py": b"def test():\n    pass\n",
+            },
+        )
+
+        def fake_install(requirements, has_hashes, target, python_version, python_platform, cwd):
+            """Stand in for uv pip install --target.
+
+            Args:
+                requirements: Unused.
+                has_hashes: Unused.
+                target: The package directory.
+                python_version: Unused.
+                python_platform: Unused.
+                cwd: Unused.
+            """
+            make_tree(
+                target,
+                {
+                    "dep/__init__.py": b"from dep.core import VALUE\n",
+                    "dep/core.py": b"VALUE = {'x': 1, 'y': 2}\n",
+                    "dep/__pycache__/stale.cpython-39.pyc": b"stale",
+                    "dep/broken.py": b"print 'python 2'\n",
+                },
+            )
+
+        original = subject.install_dependencies
+        subject.install_dependencies = fake_install
+        try:
+            args = subject.parse_args(
+                [
+                    "build",
+                    "--lockfile", str(project / "requirements.txt"),
+                    "--source", str(project / "app"),
+                    "--handler", "app.main.handler",
+                    "--out-dir", str(base / "out"),
+                    "--python-version", RUNNING_VERSION,
+                    *(extra or []),
+                ]
+            )
+            return subject.build(args)
+        finally:
+            subject.install_dependencies = original
+
+    def test_ships_unchecked_hash_bytecode_for_app_and_dependencies(self):
+        """It adds unchecked-hash pycs beside the sources, pointing at /var/task, and drops stale ones."""
+        with tempfile.TemporaryDirectory() as scratch:
+            result = self.build_once(Path(scratch))
+            with zipfile.ZipFile(result.zip_path) as archive:
+                names = set(archive.namelist())
+                main_pyc = archive.read(f"app/__pycache__/main.{CACHE_TAG}.pyc")
+        self.assertIn("app/main.py", names)
+        self.assertIn(f"app/__pycache__/__init__.{CACHE_TAG}.pyc", names)
+        self.assertIn(f"dep/__pycache__/__init__.{CACHE_TAG}.pyc", names)
+        self.assertIn(f"dep/__pycache__/core.{CACHE_TAG}.pyc", names)
+        self.assertNotIn("dep/__pycache__/stale.cpython-39.pyc", names)
+        self.assertNotIn(f"dep/__pycache__/broken.{CACHE_TAG}.pyc", names)
+        self.assertIn("dep/broken.py", names)
+        self.assertFalse(any("tests" in name for name in names))
+        self.assertEqual(result.bytecode_files, 4)
+        self.assertEqual(int.from_bytes(main_pyc[4:8], "little"), UNCHECKED_HASH_FLAGS)
+        self.assertEqual(marshal.loads(main_pyc[16:]).co_filename, "/var/task/app/main.py")
+
+    def test_two_builds_of_the_same_input_are_byte_identical(self):
+        """It gives the same zip bytes from different directories, mtimes and hash seeds."""
+        with tempfile.TemporaryDirectory() as first_scratch, tempfile.TemporaryDirectory() as second_scratch:
+            first = self.build_once(Path(first_scratch) / "one")
+            os.environ["PYTHONHASHSEED"] = "12345"
+            try:
+                second = self.build_once(Path(second_scratch) / "elsewhere" / "two")
+            finally:
+                del os.environ["PYTHONHASHSEED"]
+            first_bytes = first.zip_path.read_bytes()
+            second_bytes = second.zip_path.read_bytes()
+        self.assertGreater(first.bytecode_files, 0)
+        self.assertEqual(first.content_hash, second.content_hash)
+        self.assertEqual(first.zip_sha256_base64, second.zip_sha256_base64)
+        self.assertEqual(first_bytes, second_bytes)
+
+    def test_the_bytecode_counts_against_the_size_limit(self):
+        """It includes the pycs in the unzipped size."""
+        with tempfile.TemporaryDirectory() as scratch:
+            with_bytecode = self.build_once(Path(scratch) / "on")
+            without_bytecode = self.build_once(Path(scratch) / "off", ["--compile-bytecode", "false"])
+        self.assertGreater(with_bytecode.unzipped_bytes, without_bytecode.unzipped_bytes)
+
+    def test_compile_bytecode_false_ships_sources_only(self):
+        """It leaves every pyc out when compilation is off."""
+        with tempfile.TemporaryDirectory() as scratch:
+            result = self.build_once(Path(scratch), ["--compile-bytecode", "false"])
+            with zipfile.ZipFile(result.zip_path) as archive:
+                names = archive.namelist()
+        self.assertEqual(result.bytecode_files, 0)
+        self.assertFalse(any(name.endswith(".pyc") for name in names))
+
+    def test_rejects_an_interpreter_that_does_not_match_the_runtime(self):
+        """It refuses to compile with a Python whose minor version differs from python-version."""
+        with tempfile.TemporaryDirectory() as scratch, self.assertRaisesRegex(subject.BuildError, "must be compiled by Python 2.7"):
+            self.build_once(Path(scratch), ["--python-version", "2.7"])
+
+    def test_target_minor_version_accepts_patch_versions(self):
+        """It reduces major.minor.patch to major.minor and rejects anything else."""
+        self.assertEqual(subject.target_minor_version("3.13.5"), "3.13")
+        self.assertEqual(subject.target_minor_version("3.13"), "3.13")
+        with self.assertRaises(subject.BuildError):
+            subject.target_minor_version("3.x")
+
+    def test_a_missing_interpreter_is_a_build_error(self):
+        """It reports an interpreter it cannot run as a BuildError."""
+        with self.assertRaisesRegex(subject.BuildError, "cannot run"):
+            subject.interpreter_minor_version("/nonexistent/python3")
 
 
 class UploadPlanTests(unittest.TestCase):

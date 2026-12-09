@@ -30,6 +30,10 @@ EXECUTE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 REQUIREMENT_NAME_PATTERN = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 IMPORTTIME_LINE = re.compile(r"^import time:\s+(\d+)\s+\|\s+(\d+)\s+\|(\s*)(\S+)\s*$")
 HEAD_NOT_FOUND_MARKERS = ("(404)", "(NoSuchKey)")
+LAMBDA_TASK_ROOT = "/var/task"
+BYTECODE_HASH_SEED = "0"
+PYTHON_VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)(?:\.\d+)?$")
+VERSION_PROBE = "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 
@@ -50,6 +54,7 @@ class BuildResult:
     file_count: int
     aws_sdk_kept: bool
     stage_dir: Path
+    bytecode_files: int
 
     def outputs(self) -> dict[str, str]:
         """Render the result as GitHub step outputs.
@@ -66,6 +71,7 @@ class BuildResult:
             "file-count": str(self.file_count),
             "aws-sdk-kept": "true" if self.aws_sdk_kept else "false",
             "stage-dir": str(self.stage_dir),
+            "bytecode-files": str(self.bytecode_files),
         }
 
 
@@ -655,6 +661,93 @@ def strip_tree(stage: Path, keep_aws_sdk: bool, exclude_patterns: list[str]) -> 
     return removed
 
 
+def target_minor_version(python_version: str) -> str:
+    """Reduce a runtime Python version to major.minor.
+
+    Args:
+        python_version: The version the Lambda runtime runs, such as 3.13 or 3.13.5.
+
+    Returns:
+        The major.minor version, such as 3.13.
+
+    Raises:
+        BuildError: The version is not major.minor or major.minor.patch.
+    """
+    match = PYTHON_VERSION_PATTERN.match(python_version.strip())
+    if match is None:
+        raise BuildError(f"python-version must be major.minor or major.minor.patch, not {python_version!r}.")
+    return f"{match.group(1)}.{match.group(2)}"
+
+
+def interpreter_minor_version(python: str) -> str:
+    """Ask an interpreter for its major.minor version.
+
+    Args:
+        python: The interpreter path.
+
+    Returns:
+        The interpreter's major.minor version.
+
+    Raises:
+        BuildError: The interpreter cannot be run.
+    """
+    try:
+        completed = subprocess.run([python, "-c", VERSION_PROBE], capture_output=True, text=True, check=False)
+    except OSError as error:
+        raise BuildError(f"cannot run {python} to compile bytecode: {error}.") from error
+    if completed.returncode != 0:
+        raise BuildError(f"{python} exited with {completed.returncode} reporting its version: {last_error_line(completed)}")
+    return completed.stdout.strip()
+
+
+def compile_bytecode(stage: Path, python: str, python_version: str) -> int:
+    """Compile every module in the package to unchecked-hash bytecode with the runtime's Python.
+
+    The zip fixes every timestamp, so timestamp-validated bytecode would look stale on Lambda.
+    Unchecked-hash bytecode is trusted as is, which suits the read-only /var/task. Source paths
+    are rewritten to /var/task and the hash seed is pinned, so the bytes do not depend on where
+    or when the build ran. A file that does not compile is reported and imports from source.
+
+    Args:
+        stage: The package directory.
+        python: The interpreter that compiles; its major.minor must match python_version.
+        python_version: The version the Lambda runtime runs.
+
+    Returns:
+        How many .pyc files the package holds afterwards.
+
+    Raises:
+        BuildError: The interpreter does not match the runtime version or cannot be run.
+    """
+    expected = target_minor_version(python_version)
+    actual = interpreter_minor_version(python)
+    if actual != expected:
+        raise BuildError(
+            f"bytecode must be compiled by Python {expected} to load on the runtime, but {python} is {actual}. "
+            "Run the build under the python-version interpreter, or pass --compile-bytecode false."
+        )
+    command = [
+        python,
+        "-m",
+        "compileall",
+        "-q",
+        "-j",
+        "0",
+        "--invalidation-mode",
+        "unchecked-hash",
+        "-s",
+        str(stage),
+        "-p",
+        LAMBDA_TASK_ROOT,
+        str(stage),
+    ]
+    print("+ " + " ".join(command), flush=True)
+    completed = subprocess.run(command, env={**os.environ, "PYTHONHASHSEED": BYTECODE_HASH_SEED}, check=False)
+    if completed.returncode != 0:
+        print("::warning::Some files did not compile to bytecode; they import from source as before.", flush=True)
+    return sum(1 for _ in stage.rglob("*.pyc"))
+
+
 def remove_path(path: Path) -> None:
     """Delete a file, link or directory tree.
 
@@ -795,7 +888,7 @@ def largest_top_level(stage: Path, count: int = 8) -> list[tuple[str, int]]:
 
 
 def build(args: argparse.Namespace) -> BuildResult:
-    """Install, copy, strip, size-check and zip one Lambda package.
+    """Install, copy, strip, compile, size-check and zip one Lambda package.
 
     Args:
         args: Parsed build arguments.
@@ -835,6 +928,7 @@ def build(args: argparse.Namespace) -> BuildResult:
         module, _ = resolve_import_target(args.handler, args.import_target)
         check_module_source(stage, module)
     removed += strip_tree(stage, keep_aws_sdk, expand_lines(args.exclude))
+    bytecode_files = compile_bytecode(stage, args.compile_python, args.python_version) if args.compile_bytecode == "true" else 0
 
     files = collect_files(stage)
     if not files:
@@ -859,8 +953,9 @@ def build(args: argparse.Namespace) -> BuildResult:
         file_count=len(files),
         aws_sdk_kept=keep_aws_sdk,
         stage_dir=stage,
+        bytecode_files=bytecode_files,
     )
-    print(f"Stripped {len(removed)} paths. AWS SDK {'kept' if keep_aws_sdk else 'stripped'}.")
+    print(f"Stripped {len(removed)} paths. AWS SDK {'kept' if keep_aws_sdk else 'stripped'}. Compiled {bytecode_files} bytecode files.")
     return result
 
 
@@ -1015,6 +1110,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     build_parser.add_argument("--upgrade-package", action="append", default=[])
     build_parser.add_argument("--export-arg", action="append", default=[])
     build_parser.add_argument("--exclude", action="append", default=[])
+    build_parser.add_argument("--compile-bytecode", choices=("true", "false"), default="true")
+    build_parser.add_argument("--compile-python", default=sys.executable)
 
     importtime_parser = commands.add_parser("importtime")
     importtime_parser.add_argument("--stage-dir", required=True)
