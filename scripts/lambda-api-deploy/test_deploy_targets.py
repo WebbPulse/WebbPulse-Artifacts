@@ -574,16 +574,12 @@ class SmokeCommandTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(line.startswith("invoke=FAILED"))
 
-    def test_fails_on_access_denied_by_default(self) -> None:
-        """It exits non-zero when the role may not invoke the alias."""
-        code, _ = self.run_command(FakeInvoke([(254, {}, "", INVOKE_DENIED)]))
-        self.assertEqual(code, 1)
-
-    def test_skips_access_denied_with_allow_unprovisioned(self) -> None:
-        """With --allow-unprovisioned it skips an alias the role may not invoke yet."""
-        code, line = self.run_command(FakeInvoke([(254, {}, "", INVOKE_DENIED)]), "--allow-unprovisioned")
-        self.assertEqual(code, 0)
-        self.assertIn("skipped", line)
+    def test_fails_on_access_denied(self) -> None:
+        """It exits non-zero after one try when the role may not invoke the alias, naming the grant."""
+        fake = FakeInvoke([(254, {}, "", INVOKE_DENIED)])
+        code, line = self.run_command(fake)
+        self.assertEqual((code, len(fake.calls)), (1, 1))
+        self.assertIn("lambda:InvokeFunction", line)
 
     def test_skips_a_function_this_run_did_not_deploy(self) -> None:
         """It skips without invoking when the function was skipped as not provisioned."""

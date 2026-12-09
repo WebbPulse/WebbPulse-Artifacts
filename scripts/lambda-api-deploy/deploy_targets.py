@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 NOT_FOUND_MARKER = "(ResourceNotFoundException)"
+ACCESS_DENIED_MARKER = "(AccessDeniedException)"
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 Sleeper = Callable[[float], None]
@@ -583,13 +584,11 @@ def smoke(args: argparse.Namespace, runner: Runner, sleeper: Sleeper) -> str:
         if result.passed:
             passed.append(f"{args.function}:{alias}")
             continue
-        if result.denied and args.allow_unprovisioned:
-            message = (
-                f"The deploy role may not invoke {args.function}:{alias} yet, so the invoke smoke is skipped as"
-                " not provisioned. Grant lambda:InvokeFunction on the alias to enable it."
+        if result.denied:
+            raise SmokeError(
+                f"The deploy role may not invoke {args.function}:{alias}: {result.detail}."
+                " Grant it lambda:InvokeFunction on the alias. The aliases have already moved."
             )
-            print(f"::notice::{message}")
-            return f"skipped, {message}"
         raise SmokeError(
             f"{args.function}:{alias} did not answer GET {args.path} with 200: {result.detail}."
             " The aliases have already moved; the job summary has the rollback commands."
@@ -630,7 +629,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     smoke_parser.add_argument("--path", default="/health")
     smoke_parser.add_argument("--region", required=True)
     smoke_parser.add_argument("--attempts", type=int, default=6)
-    smoke_parser.add_argument("--allow-unprovisioned", action="store_true")
     smoke_parser.add_argument("--result-out", default="")
 
     return parser.parse_args(argv)

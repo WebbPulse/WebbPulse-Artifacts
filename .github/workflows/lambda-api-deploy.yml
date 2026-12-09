@@ -448,14 +448,9 @@ jobs:
           SMOKE_INVOKE_FUNCTION: ${{ inputs.smoke-invoke-function }}
           SMOKE_INVOKE_PATH: ${{ inputs.smoke-invoke-path }}
           SMOKE_ATTEMPTS: ${{ inputs.smoke-attempts }}
-          ALLOW_UNPROVISIONED: ${{ inputs.allow-unprovisioned }}
         run: |
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
-          EXTRA_ARGS=()
-          if [ "$ALLOW_UNPROVISIONED" = "true" ]; then
-            EXTRA_ARGS+=(--allow-unprovisioned)
-          fi
           python3 .lambda-api-deploy-tooling/scripts/lambda-api-deploy/deploy_targets.py smoke \
             --targets "$STATE_DIR/targets.json" \
             --requested "$STATE_DIR/requested.json" \
@@ -463,8 +458,7 @@ jobs:
             --path "$SMOKE_INVOKE_PATH" \
             --region "$AWS_REGION_INPUT" \
             --attempts "$SMOKE_ATTEMPTS" \
-            --result-out "$STATE_DIR/invoke.txt" \
-            "${EXTRA_ARGS[@]}"
+            --result-out "$STATE_DIR/invoke.txt"
 
       - name: Smoke check
         if: steps.values.outputs.smoke-url != '' && steps.presence.outputs.any-present == 'true'

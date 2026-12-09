@@ -375,8 +375,8 @@ never cancelled):
    directly with an HTTP API payload v2 `GET` event for `smoke-invoke-path`, the
    shape the Lambda Web Adapter accepts, until it answers `statusCode` 200,
    `smoke-attempts` times five seconds apart. A function error, a response that
-   is not JSON or any other status fails the job, as does `AccessDeniedException`
-   unless `allow-unprovisioned` is on, which skips it with a notice. A function
+   is not JSON or any other status fails the job, as does `AccessDeniedException`,
+   at once and whatever `allow-unprovisioned` says. A function
    this run skipped as not provisioned is not invoked. This smokes the version
    just published even while the HTTP API still routes to other functions, as it
    does before a lambda-api cutover.
