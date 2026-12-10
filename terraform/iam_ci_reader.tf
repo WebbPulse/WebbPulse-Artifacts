@@ -10,16 +10,28 @@ locals {
     "ref:refs/heads/main",
   ]
 
-  ci_codeartifact_reader_subjects = sort(flatten([
-    for owner in local.ci_codeartifact_reader_subject_owners : [
-      for claim in local.ci_codeartifact_reader_subject_claims : "${owner}/*:${claim}"
-    ]
-  ]))
+  ci_codeartifact_reader_release_repositories = {
+    "Flagvane" = "1489550319"
+  }
+
+  ci_codeartifact_reader_release_subjects = [
+    for name, id in local.ci_codeartifact_reader_release_repositories :
+    "repo:WebbPulse@${local.github_org_id}/${name}@${id}:ref:refs/tags/v*"
+  ]
+
+  ci_codeartifact_reader_subjects = sort(concat(
+    flatten([
+      for owner in local.ci_codeartifact_reader_subject_owners : [
+        for claim in local.ci_codeartifact_reader_subject_claims : "${owner}/*:${claim}"
+      ]
+    ]),
+    local.ci_codeartifact_reader_release_subjects,
+  ))
 }
 
 resource "aws_iam_role" "ci_codeartifact_reader" {
   name                 = "github-ci-codeartifact-read"
-  description          = "Read-only CodeArtifact access for CI in every WebbPulse repository, assumed through GitHub OIDC by pull request runs and pushes to staging and main, so backend CI runs before a product has its own CI role."
+  description          = "Read-only CodeArtifact access for CI in every WebbPulse repository, assumed through GitHub OIDC by pull request runs, pushes to staging and main, and v* release tags in the listed release repositories, so backend CI runs before a product has its own CI role."
   max_session_duration = 3600
 
   assume_role_policy = jsonencode({
