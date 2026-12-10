@@ -192,13 +192,14 @@ def presence(args: argparse.Namespace, runner: Runner) -> PresencePlan:
         The presence plan.
 
     Raises:
-        PresenceError: The targets file is malformed, a lookup failed, or require_deploy is set and a
-            function does not exist.
+        PresenceError: The targets file is malformed, a lookup failed (access denied included, whatever
+            allow_unprovisioned says), or require_deploy is set and a function does not exist while
+            allow_unprovisioned is not.
     """
     targets_path = Path(args.targets)
     targets = load_targets(targets_path)
     plan = plan_presence(list(targets), args.region, runner)
-    if args.require_deploy and plan.skipped:
+    if args.require_deploy and plan.skipped and not args.allow_unprovisioned:
         names = ", ".join(plan.skipped)
         raise PresenceError(
             f"require-deploy is true, but {names} does not exist in {args.region}, so the deploy to"
@@ -409,6 +410,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     presence_parser.add_argument("--region", required=True)
     presence_parser.add_argument("--environment", default="")
     presence_parser.add_argument("--require-deploy", action="store_true")
+    presence_parser.add_argument("--allow-unprovisioned", action="store_true")
 
     verify_parser = commands.add_parser("verify")
     verify_parser.add_argument("--targets", required=True)

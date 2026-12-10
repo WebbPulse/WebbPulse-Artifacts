@@ -189,6 +189,28 @@ class PresenceCommandTests(unittest.TestCase):
         self.assertEqual(json.loads((scratch / "targets.json").read_text()), targets)
         self.assertFalse((scratch / "output").exists())
 
+    def test_allow_unprovisioned_overrides_require_deploy_for_missing_functions(self) -> None:
+        """With both switches a function that does not exist is skipped with a notice, not failed."""
+        code, scratch, stdout = self.run_command(
+            {"a-api": ["live"], "a-worker": ["live"]},
+            FakeAws({"a-api": (0, ""), "a-worker": (254, NOT_FOUND)}),
+            "--require-deploy",
+            "--allow-unprovisioned",
+        )
+        self.assertEqual(code, 0)
+        self.assertIn('skipped-functions=["a-worker"]', (scratch / "output").read_text().splitlines())
+        self.assertIn("::notice::Function a-worker does not exist", stdout)
+
+    def test_allow_unprovisioned_never_skips_access_denied(self) -> None:
+        """With --allow-unprovisioned an AccessDeniedException still fails and leaves the targets file alone."""
+        for extra in (("--allow-unprovisioned",), ("--allow-unprovisioned", "--require-deploy")):
+            with self.subTest(extra=extra):
+                code, scratch, _ = self.run_command(
+                    {"a-api": ["live"]}, FakeAws({"a-api": (254, ACCESS_DENIED)}), *extra
+                )
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads((scratch / "targets.json").read_text()), {"a-api": ["live"]})
+
     def test_require_deploy_passes_when_every_function_exists(self) -> None:
         """With --require-deploy it behaves as before when nothing is skipped."""
         code, scratch, _ = self.run_command({"a-api": ["live"]}, FakeAws({"a-api": (0, "")}), "--require-deploy")

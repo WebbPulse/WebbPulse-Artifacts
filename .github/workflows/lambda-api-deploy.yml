@@ -79,6 +79,11 @@ on:
         type: boolean
         required: false
         default: false
+      allow-unprovisioned:
+        description: "true lets a first deploy that runs before the Terraform apply succeed with a notice: an empty deploy-targets and unset targets variable, and a target function Lambda answers ResourceNotFoundException for, are skipped as not provisioned yet, even with require-deploy. AccessDeniedException always fails: grant the deploy role GetFunction on the planned function ARN. Never covers an empty s3-key or a failed publish. false, the default, fails on those as before."
+        type: boolean
+        required: false
+        default: false
       runner:
         description: "Runner label."
         type: string
@@ -92,7 +97,7 @@ on:
         description: "JSON list of {function, alias, from, to} for every alias this run moved."
         value: ${{ jobs.deploy.outputs.alias-moves }}
       skipped:
-        description: "true when s3-key was empty and nothing was deployed."
+        description: "true when s3-key was empty and nothing was deployed. With allow-unprovisioned, also true when the targets were unset or none of the target functions was provisioned."
         value: ${{ jobs.deploy.outputs.skipped }}
       deployed-functions:
         description: "JSON list of the target functions that exist and that this run deployed to. [] when nothing was deployed."
@@ -119,7 +124,7 @@ jobs:
     outputs:
       published-versions: ${{ steps.publish.outputs.published-versions }}
       alias-moves: ${{ steps.aliases.outputs.alias-moves }}
-      skipped: ${{ steps.values.outputs.skipped }}
+      skipped: ${{ (inputs.allow-unprovisioned && steps.presence.outputs.any-present == 'false') && 'true' || steps.values.outputs.skipped }}
       deployed-functions: ${{ steps.presence.outputs.deployed-functions || '[]' }}
       skipped-functions: ${{ steps.presence.outputs.skipped-functions || '[]' }}
     env:
@@ -132,6 +137,7 @@ jobs:
           BUCKET: ${{ inputs.s3-bucket }}
           KEY: ${{ inputs.s3-key }}
           REQUIRE_DEPLOY: ${{ inputs.require-deploy }}
+          ALLOW_UNPROVISIONED: ${{ inputs.allow-unprovisioned }}
           TARGETS_INPUT: ${{ inputs.deploy-targets }}
           TARGETS_VARIABLE: ${{ inputs.deploy-targets-variable }}
           TARGETS_FROM_VARIABLE: ${{ inputs.deploy-targets-variable != '' && vars[inputs.deploy-targets-variable] || '' }}
@@ -147,11 +153,22 @@ jobs:
 
           if [ -z "$KEY" ]; then
             echo "skipped=true" >> "$GITHUB_OUTPUT"
+            echo "skip-reason=s3-key" >> "$GITHUB_OUTPUT"
             if [ "$REQUIRE_DEPLOY" = "true" ]; then
               echo "::error::require-deploy is true, but s3-key is empty, so the deploy to ${ENVIRONMENT} would publish nothing. The zip job skipped its upload; check that the environment sets its artifact bucket."
               exit 1
             fi
             echo "::notice::s3-key is empty, so the deploy to ${ENVIRONMENT} is skipped. Nothing was published and no alias moved."
+            exit 0
+          fi
+          DEPLOY_TARGETS="${TARGETS_INPUT:-$TARGETS_FROM_VARIABLE}"
+          SMOKE_URL="${SMOKE_URL_INPUT:-$SMOKE_URL_FROM_VARIABLE}"
+          if [ -z "$DEPLOY_TARGETS" ] && [ -n "$BUCKET" ] && [ "$ALLOW_UNPROVISIONED" = "true" ]; then
+            echo "::notice::deploy-targets is empty and vars.${TARGETS_VARIABLE} is not set on the ${ENVIRONMENT} environment, so the deploy is skipped as not provisioned yet. Set the variable from the lambda-api module's deploy_targets output after the Terraform apply."
+            {
+              echo "skipped=true"
+              echo "skip-reason=deploy-targets"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "skipped=false" >> "$GITHUB_OUTPUT"
@@ -160,8 +177,6 @@ jobs:
             exit 1
           fi
 
-          DEPLOY_TARGETS="${TARGETS_INPUT:-$TARGETS_FROM_VARIABLE}"
-          SMOKE_URL="${SMOKE_URL_INPUT:-$SMOKE_URL_FROM_VARIABLE}"
           if [ -z "$DEPLOY_TARGETS" ]; then
             echo "::error::deploy-targets is empty and vars.${TARGETS_VARIABLE} is not set on the ${ENVIRONMENT} environment."
             exit 1
@@ -251,12 +266,16 @@ jobs:
         env:
           ENVIRONMENT: ${{ inputs.environment }}
           REQUIRE_DEPLOY: ${{ inputs.require-deploy }}
+          ALLOW_UNPROVISIONED: ${{ inputs.allow-unprovisioned }}
         run: |
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
           STRICT_ARGS=()
           if [ "$REQUIRE_DEPLOY" = "true" ]; then
-            STRICT_ARGS=(--require-deploy)
+            STRICT_ARGS+=(--require-deploy)
+          fi
+          if [ "$ALLOW_UNPROVISIONED" = "true" ]; then
+            STRICT_ARGS+=(--allow-unprovisioned)
           fi
           python3 .lambda-api-deploy-tooling/scripts/lambda-api-deploy/deploy_targets.py presence \
             --targets "$STATE_DIR/targets.json" \
@@ -441,7 +460,9 @@ jobs:
           OBJECT_VERSION: ${{ inputs.s3-object-version }}
           SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
           SKIPPED: ${{ steps.values.outputs.skipped }}
+          SKIP_REASON: ${{ steps.values.outputs.skip-reason }}
           REQUIRE_DEPLOY: ${{ inputs.require-deploy }}
+          TARGETS_VARIABLE: ${{ inputs.deploy-targets-variable }}
           SKIPPED_FUNCTIONS: ${{ steps.presence.outputs.skipped-functions }}
           ANY_PRESENT: ${{ steps.presence.outputs.any-present }}
         run: |
@@ -450,7 +471,9 @@ jobs:
             {
               echo "## Lambda deploy: ${ENVIRONMENT}"
               echo
-              if [ "$REQUIRE_DEPLOY" = "true" ]; then
+              if [ "$SKIP_REASON" = "deploy-targets" ]; then
+                echo "**Deploy skipped: not provisioned yet.** deploy-targets is empty and \`vars.${TARGETS_VARIABLE}\` is not set, so nothing was published and no alias moved. Set it from the lambda-api module's \`deploy_targets\` output after the Terraform apply."
+              elif [ "$REQUIRE_DEPLOY" = "true" ]; then
                 echo "**Deploy failed: s3-key is empty and require-deploy is true.** No zip was uploaded upstream, so nothing was published and no alias moved."
               else
                 echo "**Deploy skipped: s3-key is empty.** No zip was uploaded upstream, so nothing was published and no alias moved."
