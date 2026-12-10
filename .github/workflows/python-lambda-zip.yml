@@ -371,7 +371,7 @@ jobs:
           python-version: ${{ inputs.python-version }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           version: ${{ inputs.uv-version }}
           enable-cache: true
@@ -379,7 +379,7 @@ jobs:
 
       - name: Configure AWS credentials via OIDC
         if: steps.plan.outputs.needs-aws == 'true'
-        uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e
         with:
           role-to-assume: ${{ steps.values.outputs.role }}
           aws-region: ${{ inputs.aws-region }}
