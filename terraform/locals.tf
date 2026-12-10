@@ -109,11 +109,8 @@ locals {
       sub_prefixes = ["repo:WebbPulse@185014056/Standupless@1375434030"]
     }
     "CarModPicker" = {
-      id = "1034793334"
-      sub_prefixes = [
-        "repo:WebbPulse/CarModPicker",
-        "repo:WebbPulse@185014056/CarModPicker@1034793334",
-      ]
+      id           = "1034793334"
+      sub_prefixes = ["repo:WebbPulse@185014056/CarModPicker@1034793334"]
     }
     "WebbPulse-Portfolio" = {
       id           = "1029410045"

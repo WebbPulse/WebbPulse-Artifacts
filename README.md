@@ -645,9 +645,9 @@ so, which keeps them out of forked pull request runs.
   `dynamic/dependabot/dependabot-updates` on the `target-branch`, with actor
   `dependabot[bot]`. IAM refuses a GitHub trust policy without a `sub`
   condition, so the role matches `<sub_claim_prefix>:*` and lets the immutable
-  id claims carry the real check. CarModPicker still issues the legacy
-  `repo:WebbPulse/CarModPicker` prefix, which is why each repository records
-  its own. A refused assume shows up in this account's CloudTrail as
+  id claims carry the real check. Every trusted repository issues the
+  immutable prefix; each records its own as a list, so a repository can be
+  moved between prefixes with both trusted for the cut. A refused assume shows up in this account's CloudTrail as
   `AssumeRoleWithWebIdentity`, with the token's subject in `userIdentity`.
 - **The two package roles are scoped to the `publish` GitHub Environment**, so a
   workflow not bound to that environment cannot assume the role however its other
