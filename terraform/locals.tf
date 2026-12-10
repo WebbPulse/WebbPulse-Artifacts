@@ -98,20 +98,23 @@ locals {
 
   dependabot_reader_repositories = {
     "Standupless" = {
-      id         = "1375434030"
-      sub_prefix = "repo:WebbPulse@185014056/Standupless@1375434030"
+      id           = "1375434030"
+      sub_prefixes = ["repo:WebbPulse@185014056/Standupless@1375434030"]
     }
     "CarModPicker" = {
-      id         = "1034793334"
-      sub_prefix = "repo:WebbPulse/CarModPicker"
+      id = "1034793334"
+      sub_prefixes = [
+        "repo:WebbPulse/CarModPicker",
+        "repo:WebbPulse@185014056/CarModPicker@1034793334",
+      ]
     }
     "WebbPulse-Portfolio" = {
-      id         = "1029410045"
-      sub_prefix = "repo:WebbPulse@185014056/WebbPulse-Portfolio@1029410045"
+      id           = "1029410045"
+      sub_prefixes = ["repo:WebbPulse@185014056/WebbPulse-Portfolio@1029410045"]
     }
     "WebbPulse-Site" = {
-      id         = "1431798864"
-      sub_prefix = "repo:WebbPulse@185014056/WebbPulse-Site@1431798864"
+      id           = "1431798864"
+      sub_prefixes = ["repo:WebbPulse@185014056/WebbPulse-Site@1431798864"]
     }
   }
 
