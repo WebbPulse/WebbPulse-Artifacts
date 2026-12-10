@@ -1,6 +1,6 @@
 module "codeartifact" {
   source  = "terraform.webbpulse.com/WebbPulse/platform-modules/aws//modules/codeartifact"
-  version = "~> 2.0"
+  version = "2.56.0"
 
   domain = local.codeartifact_domain
 

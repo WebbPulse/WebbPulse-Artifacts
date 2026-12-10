@@ -1,6 +1,6 @@
 module "python_publisher_role" {
   source  = "terraform.webbpulse.com/WebbPulse/platform-modules/aws//modules/github-actions-role"
-  version = "~> 2.0"
+  version = "2.56.0"
 
   role_name        = "${local.prefix}-python-publisher"
   role_description = "Publishes the webbpulse Python package to the CodeArtifact python repository from WebbPulse/webbpulse-python."
@@ -14,7 +14,7 @@ module "python_publisher_role" {
 
 module "npm_publisher_role" {
   source  = "terraform.webbpulse.com/WebbPulse/platform-modules/aws//modules/github-actions-role"
-  version = "~> 2.0"
+  version = "2.56.0"
 
   role_name        = "${local.prefix}-npm-publisher"
   role_description = "Publishes the @webbpulse npm packages to the CodeArtifact npm repository from WebbPulse/webbpulse-typescript."
@@ -29,7 +29,7 @@ module "npm_publisher_role" {
 
 module "base_image_publisher_role" {
   source  = "terraform.webbpulse.com/WebbPulse/platform-modules/aws//modules/github-actions-role"
-  version = "~> 2.0"
+  version = "2.56.0"
 
   role_name        = "${local.prefix}-base-image-publisher"
   role_description = "Pushes the shared webbpulse/python-lambda-base image to ECR from the main branch of WebbPulse/WebbPulse-Artifacts."

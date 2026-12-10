@@ -1,6 +1,6 @@
 module "ecr" {
   source  = "terraform.webbpulse.com/WebbPulse/platform-modules/aws//modules/ecr-repository"
-  version = "~> 2.0"
+  version = "2.56.0"
 
   name_prefix = "webbpulse"
 
