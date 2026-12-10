@@ -23,11 +23,17 @@ jobs:
     permissions:
       contents: read
 
+  standards:
+    name: Standards
+    uses: WebbPulse/.github/.github/workflows/standards.yml@f1abd15f83d8ebc0137a58f0c103283cd3ceb67c # v3.51.0
+    permissions:
+      contents: read
+
   all-checks-passed:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint, dependency-pins]
+    needs: [workflow-lint, dependency-pins, standards]
     if: always()
     steps:
       - name: Fail unless every upstream job succeeded
@@ -36,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "$RESULTS"
-          for required in workflow-lint dependency-pins; do
+          for required in workflow-lint dependency-pins standards; do
             result="$(echo "$RESULTS" | jq -r --arg job "$required" '.[$job].result')"
             if [ "$result" != "success" ]; then
               echo "::error::$required did not succeed: $result"
