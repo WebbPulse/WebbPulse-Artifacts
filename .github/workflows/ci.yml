@@ -17,11 +17,17 @@ jobs:
     name: Lint workflows
     uses: WebbPulse/.github/.github/workflows/workflow-lint.yml@v3
 
+  dependency-pins:
+    name: Dependency pins
+    uses: WebbPulse/.github/.github/workflows/dependency-pins.yml@v3
+    permissions:
+      contents: read
+
   all-checks-passed:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint]
+    needs: [workflow-lint, dependency-pins]
     if: always()
     steps:
       - name: Fail unless every upstream job succeeded
@@ -30,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "$RESULTS"
-          for required in workflow-lint; do
+          for required in workflow-lint dependency-pins; do
             result="$(echo "$RESULTS" | jq -r --arg job "$required" '.[$job].result')"
             if [ "$result" != "success" ]; then
               echo "::error::$required did not succeed: $result"
