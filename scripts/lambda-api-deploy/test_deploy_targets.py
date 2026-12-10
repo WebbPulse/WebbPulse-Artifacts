@@ -383,5 +383,222 @@ class VerifyCommandTests(unittest.TestCase):
         self.assertEqual(self.run_command({"a-api": "7"}, FakeLambda({}, {})), 1)
 
 
+INVOKE_DENIED = (
+    "An error occurred (AccessDeniedException) when calling the Invoke operation:"
+    " User is not authorized to perform: lambda:InvokeFunction"
+)
+
+
+class FakeInvoke:
+    """Answers lambda invoke calls in order from a list of (exit code, metadata, response body, stderr)."""
+
+    def __init__(self, answers: list[tuple[int, dict[str, object], str, str]]) -> None:
+        """Store the answers.
+
+        Args:
+            answers: One answer per invoke, in order.
+        """
+        self.answers = answers
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+        """Answer one invoke, writing the response body to the outfile.
+
+        Args:
+            command: The AWS CLI command.
+
+        Returns:
+            The canned process result.
+        """
+        arguments = list(command)
+        self.calls.append(arguments)
+        code, metadata, body, stderr = self.answers[len(self.calls) - 1]
+        if code == 0:
+            Path(arguments[-1]).write_text(body)
+        return subprocess.CompletedProcess(arguments, code, stdout=json.dumps(metadata), stderr=stderr)
+
+
+OK_BODY = json.dumps({"statusCode": 200, "body": "{}"})
+OK = (0, {"StatusCode": 200}, OK_BODY, "")
+
+
+class SmokeEventTests(unittest.TestCase):
+    """smoke_event."""
+
+    def test_builds_a_v2_get_event(self) -> None:
+        """It builds an HTTP API v2 GET event for the path, splitting off the query string."""
+        event = subject.smoke_event("/health?deep=1")
+        self.assertEqual(event["version"], "2.0")
+        self.assertEqual(event["rawPath"], "/health")
+        self.assertEqual(event["rawQueryString"], "deep=1")
+        context = event["requestContext"]
+        assert isinstance(context, dict)
+        self.assertEqual(context["http"]["method"], "GET")
+        self.assertEqual(context["http"]["path"], "/health")
+
+
+class InvokeAliasTests(unittest.TestCase):
+    """invoke_alias."""
+
+    def test_passes_on_200(self) -> None:
+        """It passes on statusCode 200, invoking the alias as the qualifier with the event inline."""
+        fake = FakeInvoke([OK])
+        self.assertTrue(subject.invoke_alias("a-api", "live", "/health", "us-west-2", fake).passed)
+        call = fake.calls[0]
+        self.assertEqual(call[:3], ["aws", "lambda", "invoke"])
+        self.assertEqual(call[call.index("--qualifier") + 1], "live")
+        self.assertEqual(json.loads(call[call.index("--payload") + 1])["rawPath"], "/health")
+
+    def test_fails_on_another_status(self) -> None:
+        """It fails on any statusCode other than 200."""
+        fake = FakeInvoke([(0, {"StatusCode": 200}, json.dumps({"statusCode": 503}), "")])
+        result = subject.invoke_alias("a-api", "live", "/health", "us-west-2", fake)
+        self.assertFalse(result.passed)
+        self.assertIn("statusCode 503", result.detail)
+
+    def test_fails_on_a_function_error(self) -> None:
+        """It fails when Lambda reports a function error, even with a 200 invoke."""
+        fake = FakeInvoke([(0, {"StatusCode": 200, "FunctionError": "Unhandled"}, '{"errorMessage":"boom"}', "")])
+        result = subject.invoke_alias("a-api", "live", "/health", "us-west-2", fake)
+        self.assertFalse(result.passed)
+        self.assertIn("Unhandled", result.detail)
+
+    def test_fails_on_a_body_that_is_not_json(self) -> None:
+        """It fails when the response is not JSON."""
+        result = subject.invoke_alias("a-api", "live", "/health", "us-west-2", FakeInvoke([(0, {}, "oops", "")]))
+        self.assertFalse(result.passed)
+
+    def test_marks_access_denied(self) -> None:
+        """It fails and marks an AccessDeniedException from the invoke."""
+        result = subject.invoke_alias(
+            "a-api", "live", "/health", "us-west-2", FakeInvoke([(254, {}, "", INVOKE_DENIED)])
+        )
+        self.assertFalse(result.passed)
+        self.assertTrue(result.denied)
+
+
+class SmokeAliasTests(unittest.TestCase):
+    """smoke_alias."""
+
+    def run_smoke(self, fake: FakeInvoke, attempts: int = 3) -> tuple[subject.InvokeResult, list[float]]:
+        """Smoke a-api:live against the fake.
+
+        Args:
+            fake: The AWS CLI stand-in.
+            attempts: How many tries.
+
+        Returns:
+            The result and the waits taken.
+        """
+        waits: list[float] = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = subject.smoke_alias("a-api", "live", "/health", "us-west-2", attempts, fake, waits.append)
+        return result, waits
+
+    def test_retries_until_200(self) -> None:
+        """It retries a failing answer and passes on a later 200."""
+        fake = FakeInvoke([(0, {}, json.dumps({"statusCode": 502}), ""), OK])
+        result, waits = self.run_smoke(fake)
+        self.assertTrue(result.passed)
+        self.assertEqual(waits, [5.0])
+
+    def test_gives_up_after_the_attempts(self) -> None:
+        """It returns the last failure after every attempt fails, without waiting after the last."""
+        bad = (0, {}, json.dumps({"statusCode": 500}), "")
+        result, waits = self.run_smoke(FakeInvoke([bad, bad, bad]))
+        self.assertFalse(result.passed)
+        self.assertEqual(len(waits), 2)
+
+    def test_does_not_retry_access_denied(self) -> None:
+        """It stops at once on AccessDeniedException."""
+        fake = FakeInvoke([(254, {}, "", INVOKE_DENIED)])
+        result, waits = self.run_smoke(fake)
+        self.assertTrue(result.denied)
+        self.assertEqual((len(fake.calls), waits), (1, []))
+
+
+class SmokeCommandTests(unittest.TestCase):
+    """The smoke command."""
+
+    def run_command(
+        self, fake: FakeInvoke, *extra: str, deployed: object = None, function: str = "a-api"
+    ) -> tuple[int, str]:
+        """Run smoke against files in a scratch directory.
+
+        Args:
+            fake: The AWS CLI stand-in.
+            *extra: More smoke arguments.
+            deployed: The narrowed targets; defaults to every requested target.
+            function: The function to smoke.
+
+        Returns:
+            The exit code and the result line written for the summary.
+        """
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        requested = {"a-api": ["live"], "a-worker": ["live"]}
+        (scratch / "requested.json").write_text(json.dumps(requested))
+        (scratch / "targets.json").write_text(json.dumps(requested if deployed is None else deployed))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = subject.main(
+                [
+                    "smoke",
+                    "--targets",
+                    str(scratch / "targets.json"),
+                    "--requested",
+                    str(scratch / "requested.json"),
+                    "--function",
+                    function,
+                    "--region",
+                    "us-west-2",
+                    "--attempts",
+                    "2",
+                    "--result-out",
+                    str(scratch / "result.txt"),
+                    *extra,
+                ],
+                runner=fake,
+                sleeper=lambda _: None,
+            )
+        return code, (scratch / "result.txt").read_text()
+
+    def test_passes_on_200(self) -> None:
+        """It exits zero and records the pass."""
+        code, line = self.run_command(FakeInvoke([OK]))
+        self.assertEqual(code, 0)
+        self.assertIn("a-api:live answered GET /health with 200", line)
+
+    def test_fails_on_a_bad_status(self) -> None:
+        """It exits non-zero and records the failure."""
+        bad = (0, {}, json.dumps({"statusCode": 500}), "")
+        code, line = self.run_command(FakeInvoke([bad, bad]))
+        self.assertEqual(code, 1)
+        self.assertTrue(line.startswith("invoke=FAILED"))
+
+    def test_fails_on_access_denied(self) -> None:
+        """It exits non-zero after one try when the role may not invoke the alias, naming the grant."""
+        fake = FakeInvoke([(254, {}, "", INVOKE_DENIED)])
+        code, line = self.run_command(fake)
+        self.assertEqual((code, len(fake.calls)), (1, 1))
+        self.assertIn("lambda:InvokeFunction", line)
+
+    def test_skips_a_function_this_run_did_not_deploy(self) -> None:
+        """It skips without invoking when the function was skipped as not provisioned."""
+        fake = FakeInvoke([])
+        code, line = self.run_command(fake, deployed={"a-worker": ["live"]})
+        self.assertEqual((code, fake.calls), (0, []))
+        self.assertIn("skipped", line)
+
+    def test_fails_on_a_function_that_is_not_a_target(self) -> None:
+        """It exits non-zero when the function is not one of the deploy targets."""
+        code, line = self.run_command(FakeInvoke([]), function="a-cron")
+        self.assertEqual(code, 1)
+        self.assertIn("not one of the deploy targets", line)
+
+    def test_fails_on_a_relative_path(self) -> None:
+        """It exits non-zero when the path does not start with /."""
+        code, _ = self.run_command(FakeInvoke([]), "--path", "health")
+        self.assertEqual(code, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

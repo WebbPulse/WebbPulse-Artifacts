@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan which lambda-api deploy targets exist yet, and verify their aliases after a deploy."""
+"""Plan which lambda-api deploy targets exist yet, verify their aliases after a deploy, and smoke them by invoke."""
 
 from __future__ import annotations
 
@@ -8,13 +8,20 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 NOT_FOUND_MARKER = "(ResourceNotFoundException)"
+ACCESS_DENIED_MARKER = "(AccessDeniedException)"
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+Sleeper = Callable[[float], None]
+
+SMOKE_USER_AGENT = "webbpulse-lambda-api-deploy-smoke"
+SMOKE_HOST = "smoke.invoke.local"
 
 
 class PresenceError(Exception):
@@ -23,6 +30,19 @@ class PresenceError(Exception):
 
 class VerifyError(Exception):
     """The aliases could not be checked, or do not serve what this run published."""
+
+
+class SmokeError(Exception):
+    """The invoke smoke could not run, or an alias did not answer it with 200."""
+
+
+@dataclass(frozen=True)
+class InvokeResult:
+    """One invoke of an alias: whether it passed, and what it answered or why it failed."""
+
+    passed: bool
+    detail: str
+    denied: bool = False
 
 
 @dataclass(frozen=True)
@@ -392,6 +412,190 @@ def verify(args: argparse.Namespace, runner: Runner) -> None:
         )
 
 
+def smoke_event(path: str) -> dict[str, object]:
+    """Build an API Gateway HTTP API payload v2 GET event for a path, as the Lambda Web Adapter accepts it.
+
+    Args:
+        path: The request path, optionally with a query string, starting with /.
+
+    Returns:
+        The event.
+    """
+    raw_path, _, query = path.partition("?")
+    headers = {"accept": "application/json", "host": SMOKE_HOST, "user-agent": SMOKE_USER_AGENT}
+    return {
+        "version": "2.0",
+        "routeKey": "$default",
+        "rawPath": raw_path,
+        "rawQueryString": query,
+        "headers": headers,
+        "requestContext": {
+            "accountId": "anonymous",
+            "apiId": "smoke",
+            "domainName": SMOKE_HOST,
+            "http": {
+                "method": "GET",
+                "path": raw_path,
+                "protocol": "HTTP/1.1",
+                "sourceIp": "127.0.0.1",
+                "userAgent": SMOKE_USER_AGENT,
+            },
+            "requestId": "smoke",
+            "routeKey": "$default",
+            "stage": "$default",
+            "time": "01/Jan/2026:00:00:00 +0000",
+            "timeEpoch": 1767225600000,
+        },
+        "isBase64Encoded": False,
+    }
+
+
+def invoke_alias(function: str, alias: str, path: str, region: str, runner: Runner) -> InvokeResult:
+    """Invoke function:alias once with a GET event for path, and judge the answer.
+
+    Args:
+        function: The function name.
+        alias: The alias to invoke.
+        path: The request path.
+        region: The AWS region.
+        runner: Runs the AWS CLI command.
+
+    Returns:
+        Passed when the invoke succeeded without a function error and the response's statusCode is 200.
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        response_path = Path(scratch) / "response.json"
+        result = runner(
+            [
+                "aws",
+                "lambda",
+                "invoke",
+                "--region",
+                region,
+                "--function-name",
+                function,
+                "--qualifier",
+                alias,
+                "--cli-binary-format",
+                "raw-in-base64-out",
+                "--payload",
+                json.dumps(smoke_event(path), separators=(",", ":")),
+                "--cli-read-timeout",
+                "60",
+                str(response_path),
+            ]
+        )
+        if result.returncode != 0:
+            detail = (
+                result.stderr.strip().splitlines()[-1] if result.stderr.strip() else f"exit code {result.returncode}"
+            )
+            return InvokeResult(
+                passed=False, detail=f"invoke failed: {detail}", denied=ACCESS_DENIED_MARKER in result.stderr
+            )
+        try:
+            metadata: object = json.loads(result.stdout or "{}")
+        except json.JSONDecodeError:
+            metadata = {}
+        function_error = metadata.get("FunctionError") if isinstance(metadata, dict) else None
+        body = response_path.read_text() if response_path.exists() else ""
+    if function_error:
+        return InvokeResult(passed=False, detail=f"function error {function_error}: {body[:500]}")
+    try:
+        response: object = json.loads(body)
+    except json.JSONDecodeError:
+        return InvokeResult(passed=False, detail=f"a response that is not JSON: {body[:500]}")
+    status = response.get("statusCode") if isinstance(response, dict) else None
+    if status == 200:
+        return InvokeResult(passed=True, detail="200")
+    return InvokeResult(passed=False, detail=f"statusCode {status}: {body[:500]}")
+
+
+def smoke_alias(
+    function: str,
+    alias: str,
+    path: str,
+    region: str,
+    attempts: int,
+    runner: Runner,
+    sleeper: Sleeper,
+    interval: float = 5.0,
+) -> InvokeResult:
+    """Invoke function:alias until it answers 200, up to attempts times, interval seconds apart.
+
+    An AccessDeniedException is returned at once without retrying, since waiting does not grant access.
+
+    Args:
+        function: The function name.
+        alias: The alias to invoke.
+        path: The request path.
+        region: The AWS region.
+        attempts: How many times to try.
+        runner: Runs the AWS CLI command.
+        sleeper: Waits between attempts.
+        interval: Seconds between attempts.
+
+    Returns:
+        The first passing result, or the last failing one.
+    """
+    result = InvokeResult(passed=False, detail="not invoked")
+    for attempt in range(1, attempts + 1):
+        result = invoke_alias(function, alias, path, region, runner)
+        if result.passed:
+            print(f"{function}:{alias} answered GET {path} with 200 on attempt {attempt}.")
+            return result
+        print(f"{function}:{alias} answered GET {path} with {result.detail} on attempt {attempt} of {attempts}.")
+        if result.denied:
+            return result
+        if attempt < attempts:
+            sleeper(interval)
+    return result
+
+
+def smoke(args: argparse.Namespace, runner: Runner, sleeper: Sleeper) -> str:
+    """Smoke every alias of the named function this run deployed, by direct invoke.
+
+    Args:
+        args: Parsed smoke arguments.
+        runner: Runs the AWS CLI command.
+        sleeper: Waits between attempts.
+
+    Returns:
+        A one-line result for the job summary.
+
+    Raises:
+        SmokeError: The function is not a deploy target, or an alias did not answer 200.
+    """
+    if not args.path.startswith("/"):
+        raise SmokeError(f"smoke-invoke-path must start with /, not {args.path!r}.")
+    try:
+        requested = load_targets(Path(args.requested))
+        deployed = load_targets(Path(args.targets))
+    except PresenceError as error:
+        raise SmokeError(str(error)) from error
+    if args.function not in requested:
+        raise SmokeError(f"smoke-invoke-function {args.function} is not one of the deploy targets.")
+    if args.function not in deployed:
+        message = f"{args.function} was not deployed by this run, so the invoke smoke is skipped."
+        print(f"::notice::{message}")
+        return f"skipped, {message}"
+    passed: list[str] = []
+    for alias in deployed[args.function]:
+        result = smoke_alias(args.function, alias, args.path, args.region, args.attempts, runner, sleeper)
+        if result.passed:
+            passed.append(f"{args.function}:{alias}")
+            continue
+        if result.denied:
+            raise SmokeError(
+                f"The deploy role may not invoke {args.function}:{alias}: {result.detail}."
+                " Grant it lambda:InvokeFunction on the alias. The aliases have already moved."
+            )
+        raise SmokeError(
+            f"{args.function}:{alias} did not answer GET {args.path} with 200: {result.detail}."
+            " The aliases have already moved; the job summary has the rollback commands."
+        )
+    return f"{', '.join(passed)} answered GET {args.path} with 200"
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse the command line.
 
@@ -399,7 +603,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         argv: Arguments after the program name.
 
     Returns:
-        The parsed namespace, with command set to presence or verify.
+        The parsed namespace, with command set to presence, verify or smoke.
     """
     parser = argparse.ArgumentParser(description="Plan and verify a lambda-api deploy.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -418,20 +622,41 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     verify_parser.add_argument("--region", required=True)
     verify_parser.add_argument("--source-code-hash", default="")
 
+    smoke_parser = commands.add_parser("smoke")
+    smoke_parser.add_argument("--targets", required=True)
+    smoke_parser.add_argument("--requested", required=True)
+    smoke_parser.add_argument("--function", required=True)
+    smoke_parser.add_argument("--path", default="/health")
+    smoke_parser.add_argument("--region", required=True)
+    smoke_parser.add_argument("--attempts", type=int, default=6)
+    smoke_parser.add_argument("--result-out", default="")
+
     return parser.parse_args(argv)
 
 
-def main(argv: list[str], runner: Runner = aws_runner) -> int:
-    """Run the presence or verify command.
+def main(argv: list[str], runner: Runner = aws_runner, sleeper: Sleeper = time.sleep) -> int:
+    """Run the presence, verify or smoke command.
 
     Args:
         argv: Arguments after the program name.
         runner: Runs the AWS CLI command.
+        sleeper: Waits between smoke attempts.
 
     Returns:
         The process exit code.
     """
     args = parse_args(argv)
+    if args.command == "smoke":
+        code = 0
+        try:
+            line = smoke(args, runner, sleeper)
+        except SmokeError as error:
+            code = 1
+            line = f"FAILED, {error}"
+            print(f"::error::{error}", file=sys.stderr)
+        if args.result_out:
+            Path(args.result_out).write_text(f"invoke={line}\n")
+        return code
     if args.command == "verify":
         try:
             verify(args, runner)
