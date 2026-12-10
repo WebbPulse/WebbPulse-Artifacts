@@ -20,7 +20,7 @@ resource "aws_iam_role" "dependabot_reader" {
             "token.actions.githubusercontent.com:repository_id"       = sort([for repo in values(local.dependabot_reader_repositories) : repo.id])
           }
           StringLike = {
-            "token.actions.githubusercontent.com:sub" = sort([for repo in values(local.dependabot_reader_repositories) : "${repo.sub_prefix}:*"])
+            "token.actions.githubusercontent.com:sub" = sort(flatten([for repo in values(local.dependabot_reader_repositories) : [for prefix in repo.sub_prefixes : "${prefix}:*"]]))
           }
         }
       }
