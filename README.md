@@ -79,8 +79,9 @@ the role and the workspace are vended by the factory in `WebbPulse-Platform`.
    pin, read the current digest of the tag from the public ECR registry and
    replace the one in the Dockerfile. Take the digest on the **index**, never on
    a per-platform manifest, or the build stops being multi-architecture.
-2. Open a pull request, merge to `main`. The workflow assumes
-   `artifacts-shared-base-image-publisher` through GitHub OIDC and pushes.
+2. Open a pull request, merge to `main`. The workflow runs in the `publish`
+   environment, assumes `artifacts-shared-base-image-publisher` through GitHub
+   OIDC and pushes.
 3. The build pushes exactly one tag, `sha-<full commit sha>`, as a
    multi-architecture manifest holding `linux/amd64` and `linux/arm64`. The
    workflow asserts the pushed manifest **is** an index and holds both platforms.
@@ -226,13 +227,14 @@ so, which keeps them out of forked pull request runs.
   immutable prefix; each records its own as a list, so a repository can be
   moved between prefixes with both trusted for the cut. A refused assume shows up in this account's CloudTrail as
   `AssumeRoleWithWebIdentity`, with the token's subject in `userIdentity`.
-- **The two package roles are scoped to the `publish` GitHub Environment**, so a
+- **The publisher roles are scoped to the `publish` GitHub Environment**, so a
   workflow not bound to that environment cannot assume the role however its other
-  workflows are written. The environment must exist in the package repository
-  before the first release, or the token carries no `environment:publish` subject
-  and the assume is refused. The base image role is scoped to
-  `ref:refs/heads/main` instead: its tag is the commit sha, cannot move, and a
-  bad image is superseded by the next commit rather than burning a version.
+  workflows are written. The environment must exist in the publishing repository,
+  declared in WebbPulse-Platform with its deployment policy, before the role is
+  used, or the token carries no `environment:publish` subject and the assume is
+  refused. The package repositories limit `publish` to release tags; this
+  repository limits it to `main`, because every product Lambda builds on the
+  base image.
 - **Nothing publishes into a store repository or into `shared`.** A first-party
   package in a repository that proxies a public registry, or in the fan-in, would
   shadow the public package of the same name for everything downstream. The store
