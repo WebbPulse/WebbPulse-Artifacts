@@ -25,7 +25,7 @@ jobs:
 
   standards:
     name: Standards
-    uses: WebbPulse/.github/.github/workflows/standards.yml@f1abd15f83d8ebc0137a58f0c103283cd3ceb67c # v3.51.0
+    uses: WebbPulse/.github/.github/workflows/standards.yml@ca1b83d6f532c79a1de4a042df695e44938ce732 # v3.65.0
     permissions:
       contents: read
 
