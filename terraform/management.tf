@@ -3,7 +3,7 @@ module "app_baseline" {
   version = "2.56.0"
 
   name                = local.prefix
-  notification_emails = ["tyler@webbpulse.com"]
+  notification_emails = local.notification_emails
 
   resource_group_description = "All WebbPulse Artifacts managed resources"
   resource_group_tag_filters = {

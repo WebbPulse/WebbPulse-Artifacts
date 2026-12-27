@@ -1,0 +1,6 @@
+boto3
+cryptography==50.0.2
+pyjwt==2.15.1
+pyright
+pytest
+ruff

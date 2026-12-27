@@ -120,3 +120,23 @@ output "ci_codeartifact_reader_role_arn" {
   description = "Role every WebbPulse repository's CI assumes through GitHub OIDC to read CodeArtifact when it has no product CI role, set as the org-level CODEARTIFACT_READ_ROLE_ARN Actions variable"
   value       = aws_iam_role.ci_codeartifact_reader.arn
 }
+
+output "release_doorbell_url" {
+  description = "Payload URL of the WebbPulse organization webhook that rings the release doorbell"
+  value       = aws_lambda_function_url.release_doorbell_receiver.function_url
+}
+
+output "release_doorbell_kms_alias" {
+  description = "KMS key alias the two release doorbell secret parameters must be encrypted with"
+  value       = aws_kms_alias.release_doorbell.name
+}
+
+output "release_doorbell_webhook_secret_parameter" {
+  description = "Name of the SecureString parameter holding the webhook secret, created by hand and never read by Terraform"
+  value       = local.release_doorbell_webhook_secret_parameter
+}
+
+output "release_doorbell_private_key_parameter" {
+  description = "Name of the SecureString parameter holding the GitHub App private key, created by hand and never read by Terraform"
+  value       = local.release_doorbell_private_key_parameter
+}

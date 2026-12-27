@@ -9,6 +9,8 @@ locals {
     ManagedBy   = "terraform"
   }
 
+  notification_emails = ["tyler@webbpulse.com"]
+
   codeartifact_domain = "webbpulse"
 
   consumer_account_ids = [
