@@ -29,6 +29,9 @@ locals {
     "658652553960",
     "105223175157",
     "244525753875",
+    "004170646619",
+    "229844518062",
+    "217411213310",
   ]
 
   python_publish_repository_arn = module.codeartifact.repository_arns["python"]
