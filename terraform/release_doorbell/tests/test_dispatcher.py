@@ -17,7 +17,7 @@ REPOSITORY = "WebbPulse/Standupless"
 KEY_PARAMETER = "/artifacts-shared/release-doorbell/app-private-key"
 CLIENT_ID = "Iv23liExample"
 MINTED = "installation-token"
-PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=3072)
 PRIVATE_KEY_PEM = PRIVATE_KEY.private_bytes(
     serialization.Encoding.PEM,
     serialization.PrivateFormat.TraditionalOpenSSL,
