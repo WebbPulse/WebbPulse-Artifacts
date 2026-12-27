@@ -1,1 +1,4 @@
 allow = []
+
+[presets]
+python = "0.235.0"

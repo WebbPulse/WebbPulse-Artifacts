@@ -12,11 +12,13 @@ single project owns. It deploys into the AWS account `WebbPulse Artifacts`
 | **ECR** | `webbpulse/python-lambda-base`, the base layer the per-domain FastAPI Lambdas are built on |
 | **Publisher roles** | Three IAM roles assumed through GitHub OIDC, plus this account's GitHub OIDC provider |
 | **Dependabot reader role** | One read-only IAM role Dependabot update jobs in the product repositories assume through GitHub OIDC |
-| **Account housekeeping** | A tag-based resource group, Cost Explorer anomaly detection, two budgets |
+| **Release doorbell** | Two small Lambdas, a queue and a table that start a production release when a product's staging checks go green |
+| **Account housekeeping** | An alert topic, a tag-based resource group, Cost Explorer anomaly detection, two budgets |
 
-No workloads run in this account: no Lambdas serving traffic, no databases, no
-CloudFront. Those live in the application accounts, which read from this one
-at build time.
+No product workloads run in this account: no product Lambdas, no product
+databases, no CloudFront. Those live in the application accounts, which read from
+this one at build time. The release doorbell is the one exception that answers
+requests, and it serves the release pipeline rather than a product.
 
 There is one environment, `shared`, and one branch, `main`. A package registry
 and a base image registry are consumed by production and staging alike; an
@@ -26,6 +28,37 @@ from staging is which version each deploys, not which registry it reads.
 Naming: **Platform** is the control plane (the `WebbPulse-Platform` repository,
 its workspace, and the HCP project holding the two Terraform roots). **Artifacts**
 is this, the shared build services account. The words are not interchangeable.
+
+### The release doorbell
+
+```
+org webhook (check_run) -> receiver Lambda -> queue -> dispatcher Lambda -> promote-hub.yml
+```
+
+The receiver verifies the webhook's HMAC signature, keeps only a successful
+`all-checks-passed` or `e2e (staging)` check on an enrolled repository's
+`staging` branch, and queues that repository's name. A minute later the
+dispatcher starts `promote-hub.yml` on `main` of `WebbPulse/.github`, which
+re-reads everything from GitHub and decides whether to release. The doorbell
+itself decides nothing.
+
+The enrolled repositories are `release_doorbell_repositories` in
+`terraform/variables.tf`. Keep it equal to `tools/auto-release/repos.json` in
+`WebbPulse/.github`.
+
+Terraform does not manage the two secret parameters, because the provider would
+decrypt them on every plan. It owns their names and the KMS key they must use:
+
+| Parameter | Holds | Read by |
+| --- | --- | --- |
+| `/artifacts-shared/release-doorbell/webhook-secret` | The organization webhook's secret | the receiver |
+| `/artifacts-shared/release-doorbell/app-private-key` | The GitHub App's private key | the dispatcher |
+
+Both are `SecureString` parameters encrypted with
+`alias/artifacts-shared-release-doorbell`. The key policy lets an administrator
+write them and nobody but the one Lambda read them. Until they exist the
+receiver refuses every delivery and the dispatcher parks every request, and both
+raise an alarm on the `artifacts-shared-alerts` topic.
 
 ### The registry layout
 

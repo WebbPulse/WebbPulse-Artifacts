@@ -1,0 +1,7 @@
+[tool.ruff]
+extend = "../../.webbpulse/ruff.toml"
+line-length = 100
+
+[tool.pytest.ini_options]
+addopts = "-p no:cacheprovider"
+pythonpath = ["."]
