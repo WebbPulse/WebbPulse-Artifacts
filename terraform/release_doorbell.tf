@@ -338,7 +338,7 @@ data "aws_lambda_layer_version" "release_doorbell_crypto" {
 
   lifecycle {
     postcondition {
-      condition     = self.source_code_hash == local.release_doorbell_layer_sha256
+      condition     = self.code_sha256 == local.release_doorbell_layer_sha256
       error_message = "The signing layer's content does not match its pinned SHA-256."
     }
   }
