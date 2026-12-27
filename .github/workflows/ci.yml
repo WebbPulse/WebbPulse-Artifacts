@@ -29,11 +29,20 @@ jobs:
     permissions:
       contents: read
 
+  terraform-lint:
+    name: Terraform lint
+    permissions:
+      contents: read
+    uses: WebbPulse/.github/.github/workflows/terraform-lint.yml@v3
+    with:
+      working-directories: terraform
+      state-secrets: enforce
+
   all-checks-passed:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint, dependency-pins, standards]
+    needs: [workflow-lint, dependency-pins, standards, terraform-lint]
     if: always()
     steps:
       - name: Fail unless every upstream job succeeded
@@ -42,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "$RESULTS"
-          for required in workflow-lint dependency-pins standards; do
+          for required in workflow-lint dependency-pins standards terraform-lint; do
             result="$(echo "$RESULTS" | jq -r --arg job "$required" '.[$job].result')"
             if [ "$result" != "success" ]; then
               echo "::error::$required did not succeed: $result"
