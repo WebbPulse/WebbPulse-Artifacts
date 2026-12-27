@@ -1,21 +1,7 @@
 [tool.ruff]
+extend = "../../.webbpulse/ruff.toml"
 line-length = 100
-target-version = "py313"
-
-[tool.ruff.lint]
-select = ["ALL"]
-ignore = ["COM812", "CPY001", "D203", "D213"]
-
-[tool.ruff.lint.pydocstyle]
-convention = "google"
-
-[tool.ruff.lint.per-file-ignores]
-"test_*.py" = ["EM101", "S101", "S105", "S106", "PLR2004", "INP001"]
-"*.py" = ["INP001"]
-
-[tool.pyright]
-pythonVersion = "3.13"
-typeCheckingMode = "standard"
 
 [tool.pytest.ini_options]
 addopts = "-p no:cacheprovider"
+pythonpath = ["."]

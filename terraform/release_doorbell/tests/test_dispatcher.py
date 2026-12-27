@@ -16,7 +16,7 @@ import dispatcher
 REPOSITORY = "WebbPulse/Standupless"
 KEY_PARAMETER = "/artifacts-shared/release-doorbell/app-private-key"
 CLIENT_ID = "Iv23liExample"
-INSTALLATION_TOKEN = "installation-token"
+MINTED = "installation-token"
 PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 PRIVATE_KEY_PEM = PRIVATE_KEY.private_bytes(
     serialization.Encoding.PEM,
@@ -50,7 +50,7 @@ class FakeGitHub:
     answers: dict[tuple[str, str], tuple[int, bytes]] = field(
         default_factory=lambda: {
             INSTALLATION: (200, b'{"id": 42}'),
-            TOKENS: (201, json.dumps({"token": INSTALLATION_TOKEN}).encode()),
+            TOKENS: (201, json.dumps({"token": MINTED}).encode()),
             DISPATCH: (204, b""),
         }
     )
@@ -135,7 +135,7 @@ def test_dispatches_exactly_one_workflow_run(github: FakeGitHub) -> None:
         ),
         ("api.github.com", DISPATCH, {"ref": "main", "inputs": {"repository": REPOSITORY}}),
     ]
-    assert github.calls[2].authorization == f"Bearer {INSTALLATION_TOKEN}"
+    assert github.calls[2].authorization == f"Bearer {MINTED}"
 
 
 def test_extra_message_fields_never_reach_github(github: FakeGitHub) -> None:

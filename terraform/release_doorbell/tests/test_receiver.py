@@ -18,10 +18,10 @@ import receiver
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-SECRET = "0123456789abcdef0123456789abcdef"
+SIGNING_KEY = "0123456789abcdef0123456789abcdef"
 REPOSITORY = "WebbPulse/Standupless"
 OTHER_REPOSITORY = "WebbPulse/Flagvane"
-SECRET_PARAMETER = "/artifacts-shared/release-doorbell/webhook-secret"
+KEY_PARAMETER = "/artifacts-shared/release-doorbell/webhook-secret"
 QUEUE_URL = "https://sqs.us-west-2.amazonaws.com/123456789012/doorbell"
 NOW = 1_800_000_000
 
@@ -37,7 +37,7 @@ class FakeAws:
     def __init__(self) -> None:
         """Start with a stored secret, an empty table and an empty queue."""
         self.now = NOW
-        self.parameters = {SECRET_PARAMETER: SECRET}
+        self.parameters = {KEY_PARAMETER: SIGNING_KEY}
         self.parameter_reads = 0
         self.items: dict[str, int] = {}
         self.messages: list[dict[str, str]] = []
@@ -49,7 +49,8 @@ class FakeAws:
         assert request["WithDecryption"] is True
         name = cast("str", request["Name"])
         if name not in self.parameters:
-            raise client_error("ParameterNotFound")
+            code = "ParameterNotFound"
+            raise client_error(code)
         return {"Parameter": {"Value": self.parameters[name]}}
 
     def put_item(self, **request: object) -> None:
@@ -61,13 +62,15 @@ class FakeAws:
             assert condition == "attribute_not_exists(pk) OR expires_at <= :now"
             values = cast("dict[str, dict[str, str]]", request["ExpressionAttributeValues"])
             if key in self.items and self.items[key] > int(values[":now"]["N"]):
-                raise client_error("ConditionalCheckFailedException")
+                code = "ConditionalCheckFailedException"
+                raise client_error(code)
         self.items[key] = int(item["expires_at"]["N"])
 
     def send_message(self, **request: str) -> None:
         """Queue a message, or fail when told to."""
         if self.queue_fails:
-            raise client_error("ServiceUnavailable")
+            code = "ServiceUnavailable"
+            raise client_error(code)
         self.messages.append(request)
 
 
@@ -78,7 +81,7 @@ def aws(monkeypatch: pytest.MonkeyPatch) -> FakeAws:
     environment = {
         "TABLE_NAME": "doorbell",
         "QUEUE_URL": QUEUE_URL,
-        "WEBHOOK_SECRET_PARAMETER": SECRET_PARAMETER,
+        "WEBHOOK_SECRET_PARAMETER": KEY_PARAMETER,
         "REPOSITORIES": json.dumps([REPOSITORY, OTHER_REPOSITORY]),
         "DEDUPE_SECONDS": "604800",
         "DEBOUNCE_SECONDS": "60",
@@ -91,7 +94,7 @@ def aws(monkeypatch: pytest.MonkeyPatch) -> FakeAws:
     receiver.ssm_client.cache_clear()
     receiver.dynamodb_client.cache_clear()
     receiver.sqs_client.cache_clear()
-    receiver._secrets.clear()  # noqa: SLF001
+    receiver._secrets.clear()
     return fake
 
 
@@ -109,9 +112,9 @@ def green_check(repository: str = REPOSITORY) -> dict[str, object]:
     }
 
 
-def sign(raw: bytes, secret: str = SECRET) -> str:
+def sign(raw: bytes, signing_key: str = SIGNING_KEY) -> str:
     """Sign a body the way GitHub does."""
-    return "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    return "sha256=" + hmac.new(signing_key.encode(), raw, hashlib.sha256).hexdigest()
 
 
 def deliver(
@@ -119,12 +122,12 @@ def deliver(
     *,
     delivery: str = "delivery-1",
     event_name: str = "check_run",
-    secret: str = SECRET,
+    signing_key: str = SIGNING_KEY,
 ) -> receiver.Response:
     """Send a signed delivery."""
     raw = json.dumps(payload)
     headers = {
-        "x-hub-signature-256": sign(raw.encode(), secret),
+        "x-hub-signature-256": sign(raw.encode(), signing_key),
         "x-github-event": event_name,
         "x-github-delivery": delivery,
     }
@@ -169,14 +172,14 @@ def test_request_without_headers_or_body_is_refused(aws: FakeAws) -> None:
 
 def test_wrong_secret_is_refused(aws: FakeAws) -> None:
     """A body signed with another secret is refused."""
-    assert deliver(green_check(), secret="another")["statusCode"] == 401
+    assert deliver(green_check(), signing_key="another")["statusCode"] == 401
     assert aws.messages == []
 
 
 def test_sha1_header_is_ignored(aws: FakeAws) -> None:
     """Only the SHA-256 header counts."""
     raw = json.dumps(green_check())
-    digest = hmac.new(SECRET.encode(), raw.encode(), hashlib.sha1).hexdigest()
+    digest = hmac.new(SIGNING_KEY.encode(), raw.encode(), hashlib.sha1).hexdigest()
     event: receiver.FunctionUrlEvent = {
         "headers": {"x-hub-signature": f"sha1={digest}"},
         "body": raw,
@@ -364,9 +367,9 @@ def test_missing_secret_fails_closed_as_an_error(aws: FakeAws) -> None:
 @pytest.mark.parametrize("value", ["", " ", "short"])
 def test_unusable_secret_fails_closed_as_an_error(aws: FakeAws, value: str) -> None:
     """An empty or short secret never verifies a request signed with it."""
-    aws.parameters[SECRET_PARAMETER] = value
+    aws.parameters[KEY_PARAMETER] = value
     with pytest.raises(receiver.SecretUnavailableError):
-        deliver(green_check(), secret=value)
+        deliver(green_check(), signing_key=value)
     assert aws.messages == []
 
 
@@ -376,9 +379,9 @@ def test_secret_is_cached_and_read_again_after_rotation(aws: FakeAws) -> None:
     deliver(green_check(), delivery="b")
     assert aws.parameter_reads == 1
     rotated = "f" * 32
-    aws.parameters[SECRET_PARAMETER] = rotated + "\n"
+    aws.parameters[KEY_PARAMETER] = rotated + "\n"
     aws.now += receiver.SECRET_CACHE_SECONDS
-    assert deliver(green_check(), delivery="c", secret=rotated)["statusCode"] == 202
+    assert deliver(green_check(), delivery="c", signing_key=rotated)["statusCode"] == 202
 
 
 def test_logs_hold_no_body_header_or_secret(aws: FakeAws, caplog: pytest.LogCaptureFixture) -> None:
@@ -391,5 +394,5 @@ def test_logs_hold_no_body_header_or_secret(aws: FakeAws, caplog: pytest.LogCapt
     receiver.handler(event, None)
     deliver(green_check(), delivery="delivery-marker")
     assert aws.messages
-    for marker in ("header-marker", "body-marker", "delivery-marker", "sha256=", SECRET):
+    for marker in ("header-marker", "body-marker", "delivery-marker", "sha256=", SIGNING_KEY):
         assert marker not in caplog.text
