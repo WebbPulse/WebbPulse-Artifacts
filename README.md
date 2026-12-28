@@ -42,6 +42,12 @@ dispatcher starts `promote-hub.yml` on `main` of `WebbPulse/.github`, which
 re-reads everything from GitHub and decides whether to release. The doorbell
 itself decides nothing.
 
+When a release is held or a release workflow fails, a job named `Release needs
+attention` fails on `main` of `WebbPulse/.github`. The same webhook delivers that
+check, the receiver logs `release needs attention`, and the
+`artifacts-shared-release-doorbell-release-held` alarm emails the
+`artifacts-shared-alerts` topic. The failed run says which release and why.
+
 The enrolled repositories are `release_doorbell_repositories` in
 `terraform/variables.tf`. Keep it equal to `tools/auto-release/repos.json` in
 `WebbPulse/.github`.

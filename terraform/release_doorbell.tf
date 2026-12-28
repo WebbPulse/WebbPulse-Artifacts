@@ -35,6 +35,9 @@ locals {
   release_doorbell_layer_version = 40
   release_doorbell_layer_sha256  = "+baXxt/mnylPkYtDJB4Z66zHXnhc5/Cns7jNhncpU1E="
 
+  release_doorbell_metric_namespace = "ReleaseDoorbell"
+  release_doorbell_held_metric      = "ReleaseNeedsAttention"
+
   release_doorbell_alarms = {
     "dead-letters" = {
       description = "A release request failed three times and is parked on the dead letter queue. Read the dispatcher's log, fix the cause and redrive the queue."
@@ -49,6 +52,14 @@ locals {
       namespace   = "AWS/Lambda"
       metric_name = "Errors"
       dimensions  = { FunctionName = aws_lambda_function.release_doorbell_dispatcher.function_name }
+      statistic   = "Sum"
+      threshold   = 0
+    }
+    "release-held" = {
+      description = "A release is held or a release workflow failed. Open the newest failed promote-hub or auto-release run in WebbPulse/.github: its log names the repository and the gate that held it."
+      namespace   = local.release_doorbell_metric_namespace
+      metric_name = local.release_doorbell_held_metric
+      dimensions  = {}
       statistic   = "Sum"
       threshold   = 0
     }
@@ -266,6 +277,18 @@ resource "aws_cloudwatch_log_group" "release_doorbell" {
 
   name              = "/aws/lambda/${each.value}"
   retention_in_days = 30
+}
+
+resource "aws_cloudwatch_log_metric_filter" "release_doorbell_held" {
+  name           = "${local.release_doorbell_name}-release-held"
+  log_group_name = aws_cloudwatch_log_group.release_doorbell["receiver"].name
+  pattern        = "\"release needs attention\""
+
+  metric_transformation {
+    namespace = local.release_doorbell_metric_namespace
+    name      = local.release_doorbell_held_metric
+    value     = "1"
+  }
 }
 
 data "aws_iam_policy_document" "release_doorbell_runtime" {
