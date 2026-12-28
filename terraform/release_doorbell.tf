@@ -379,7 +379,7 @@ resource "aws_lambda_function" "release_doorbell_receiver" {
   memory_size      = 256
   timeout          = 10
 
-  reserved_concurrent_executions = 5
+  reserved_concurrent_executions = 50
 
   environment {
     variables = {
