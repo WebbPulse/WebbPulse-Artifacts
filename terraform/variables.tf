@@ -41,9 +41,9 @@ variable "release_doorbell_repositories" {
 }
 
 variable "release_doorbell_app_client_id" {
-  description = "Client id of the GitHub App that dispatches promote-hub.yml. It is public, not a secret. Empty until the App exists, and until then every dispatch fails and is parked on the dead letter queue."
+  description = "Client id of the GitHub App that dispatches promote-hub.yml. It is public, not a secret. While it is empty, every dispatch fails and is parked on the dead letter queue."
   type        = string
-  default     = ""
+  default     = "Iv23liX3vFE4qkIxGd7n"
 
   validation {
     condition     = can(regex("^[0-9A-Za-z.]*$", var.release_doorbell_app_client_id))
