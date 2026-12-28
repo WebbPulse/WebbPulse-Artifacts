@@ -7,6 +7,10 @@ delivery could do is ask for a promotion whose own gates re-read all state from 
 
 The queue delays each message by the debounce window. An event dropped inside the window is
 therefore still covered: the promotion it would have asked for starts after the window closes.
+
+The release workflows in ``WebbPulse/.github`` fail one fixed check when a release is held or
+broken. A verified delivery of that failure is only logged, as a fixed phrase that a metric
+filter turns into an alarm.
 """
 
 from __future__ import annotations
@@ -41,6 +45,9 @@ MINIMUM_SECRET_LENGTH = 32
 SIGNATURE_PATTERN = re.compile(r"sha256=[0-9a-f]{64}")
 DELIVERY_PATTERN = re.compile(r"[0-9A-Za-z-]{1,64}")
 RELEASE_CHECKS = frozenset({"all-checks-passed", "e2e (staging)"})
+ORGANIZATION = "WebbPulse"
+ATTENTION_REPOSITORY = "WebbPulse/.github"
+ATTENTION_CHECK = "Release needs attention"
 BOTO_CONFIG = Config(connect_timeout=2, read_timeout=2, retries={"total_max_attempts": 2})
 
 
@@ -300,12 +307,33 @@ def release_repository(event_name: str, payload: object) -> str | None:
         and isinstance(check, str)
         and check in RELEASE_CHECKS
         and nested(payload, "check_run", "check_suite", "head_branch") == "staging"
-        and nested(payload, "organization", "login") == "WebbPulse"
+        and nested(payload, "organization", "login") == ORGANIZATION
         and isinstance(repository, str)
         and repository in settings().repositories
     ):
         return repository
     return None
+
+
+def needs_attention(event_name: str, payload: object) -> bool:
+    """Decide whether a verified delivery says a release is held or broken.
+
+    Args:
+        event_name: The ``X-GitHub-Event`` header.
+        payload: The parsed body.
+
+    Returns:
+        Whether the release workflows' attention check failed on ``main``.
+    """
+    return (
+        event_name == "check_run"
+        and nested(payload, "action") == "completed"
+        and nested(payload, "check_run", "conclusion") == "failure"
+        and nested(payload, "check_run", "name") == ATTENTION_CHECK
+        and nested(payload, "check_run", "check_suite", "head_branch") == "main"
+        and nested(payload, "organization", "login") == ORGANIZATION
+        and nested(payload, "repository", "full_name") == ATTENTION_REPOSITORY
+    )
 
 
 def claim(key: str, seconds: int) -> bool:
@@ -399,9 +427,11 @@ def handler(event: FunctionUrlEvent, _context: object) -> Response:
         payload: object = json.loads(raw)
     except ValueError:
         return respond(400, "signed body is not JSON")
-    repository = release_repository(headers.get("x-github-event", ""), payload)
+    event_name = headers.get("x-github-event", "")
+    repository = release_repository(event_name, payload)
     if repository is None:
-        return respond(204, "nothing to release")
+        held = needs_attention(event_name, payload)
+        return respond(204, "release needs attention" if held else "nothing to release")
     delivery = headers.get("x-github-delivery", "")
     if DELIVERY_PATTERN.fullmatch(delivery) is None:
         return respond(400, "no usable delivery id")

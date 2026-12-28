@@ -304,6 +304,64 @@ def test_each_filter_field_must_match(
     assert aws.items == {}
 
 
+def attention_check() -> dict[str, object]:
+    """Build the delivery the release workflows cause when a release is held."""
+    return {
+        "action": "completed",
+        "check_run": {
+            "name": "Release needs attention",
+            "conclusion": "failure",
+            "check_suite": {"head_branch": "main"},
+        },
+        "organization": {"login": "WebbPulse"},
+        "repository": {"full_name": "WebbPulse/.github"},
+    }
+
+
+def test_a_held_release_logs_the_alarm_phrase_and_queues_nothing(
+    aws: FakeAws, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The phrase the metric filter matches is logged, and no release is asked for."""
+    caplog.set_level(logging.INFO)
+    assert deliver(attention_check())["statusCode"] == 204
+    assert "release needs attention" in caplog.text
+    assert aws.messages == []
+    assert aws.items == {}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        edit("action", "created"),
+        edit("check_run.conclusion", "success"),
+        edit("check_run.conclusion", "skipped"),
+        edit("check_run.name", "release needs attention"),
+        edit("check_run.name", ["Release needs attention"]),
+        edit("check_run.check_suite.head_branch", "tw/anything"),
+        edit("organization.login", "webbpulse-fork"),
+        edit("repository.full_name", "WebbPulse/Standupless"),
+    ],
+)
+def test_nothing_else_raises_the_hold_alarm(
+    aws: FakeAws, caplog: pytest.LogCaptureFixture, change: Callable[[dict[str, object]], None]
+) -> None:
+    """Changing any one field keeps the alarm phrase out of the log."""
+    caplog.set_level(logging.INFO)
+    payload = attention_check()
+    change(payload)
+    assert deliver(payload)["statusCode"] == 204
+    assert "release needs attention" not in caplog.text
+    assert aws.messages == []
+
+
+def test_an_unsigned_hold_is_refused(aws: FakeAws, caplog: pytest.LogCaptureFixture) -> None:
+    """Nobody without the webhook secret can raise the alarm."""
+    caplog.set_level(logging.INFO)
+    assert deliver(attention_check(), signing_key="x" * 40)["statusCode"] == 401
+    assert "release needs attention" not in caplog.text
+    assert aws.messages == []
+
+
 @pytest.mark.parametrize("event_name", ["ping", "check_suite", "workflow_run", ""])
 def test_other_events_are_ignored(aws: FakeAws, event_name: str) -> None:
     """Only check_run events count."""
