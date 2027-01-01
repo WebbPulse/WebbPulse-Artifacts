@@ -1,7 +1,10 @@
 # WebbPulse-Artifacts
 
 Terraform for the shared build services every WebbPulse project consumes and no
-single project owns. It deploys into the AWS account `WebbPulse Artifacts`
+single project owns: the private Python and npm package registry, the Python Lambda
+base image, and the webhook that starts product releases. It is in daily use by the
+WebbPulse products, and is public as a working example rather than as something to
+install. It deploys into the AWS account `WebbPulse Artifacts`
 (`432410731887`), in the `Infrastructure` OU of organization `o-dagzjjexew`.
 
 ## What this root owns
@@ -9,11 +12,12 @@ single project owns. It deploys into the AWS account `WebbPulse Artifacts`
 | | |
 | --- | --- |
 | **CodeArtifact** | The `webbpulse` domain and its five repositories: the first-party Python and npm packages, plus the upstream connections that proxy PyPI and npm |
-| **ECR** | `webbpulse/python-lambda-base`, the base layer the per-domain FastAPI Lambdas are built on |
+| **ECR** | `webbpulse/python-lambda-base`, the base layer for the product backends' container images |
 | **Publisher roles** | Three IAM roles assumed through GitHub OIDC, plus this account's GitHub OIDC provider |
+| **CI reader role** | `github-ci-codeartifact-read`, a read-only IAM role CI in any WebbPulse repository can assume through GitHub OIDC |
 | **Dependabot reader role** | One read-only IAM role Dependabot update jobs in the product repositories assume through GitHub OIDC |
 | **Release doorbell** | Two small Lambdas, a queue and a table that start a production release when a product's staging checks go green |
-| **Account housekeeping** | An alert topic, a tag-based resource group, Cost Explorer anomaly detection, two budgets |
+| **Account housekeeping** | An alert topic, a tag-based resource group, Cost Explorer anomaly detection, two budgets, the Lambda concurrency quota |
 
 No product workloads run in this account: no product Lambdas, no product
 databases, no CloudFront. Those live in the application accounts, which read from
@@ -25,9 +29,9 @@ and a base image registry are consumed by production and staging alike; an
 artifact is immutable and carries its own version, so what separates production
 from staging is which version each deploys, not which registry it reads.
 
-Naming: **Platform** is the control plane (the `WebbPulse-Platform` repository,
-its workspace, and the HCP project holding the two Terraform roots). **Artifacts**
-is this, the shared build services account. The words are not interchangeable.
+Naming: **Platform** is the private `WebbPulse-Platform` repository, which vends this
+account's workspace and run role. **Artifacts** is this, the shared build services
+account. The words are not interchangeable.
 
 ### The release doorbell
 
@@ -102,12 +106,27 @@ role's own identity policy.
    zero replacements is the acceptance bar. A registry that is destroyed and
    recreated loses every artifact in it, and a published package version can
    never be republished under the same version.
-3. Merge. The `WebbPulse-Artifacts` workspace queues a plan on `main`.
-4. Confirm the held apply by hand on the WebbPulse control plane (`terraform.webbpulse.com`).
+3. Merge. The `WebbPulse-Artifacts` workspace on the WebbPulse control plane
+   (`terraform.webbpulse.com`) plans on `main` and **applies without a confirmation**,
+   so the pull request plan is the gate. A change outside `terraform/` starts no run.
+4. Read the apply's own plan and confirm it did what the reviewed plan said.
 
 Credentials are never static. The workspace federates into an IAM run role in
 this account through the control plane's run role credentials, and both
 the role and the workspace are vended by the factory in `WebbPulse-Platform`.
+
+### Checks
+
+CI runs the workflow lint, dependency pin, standards and Terraform lint checks, and
+the release doorbell's own tests. `all-checks-passed` and the control plane's
+`webbpulse-terraform` check are required on `main`. To run the doorbell checks
+locally, with Python 3.13 in a virtual environment:
+
+```sh
+cd terraform/release_doorbell
+python -m pip install --require-hashes --no-deps -r requirements-test.txt
+ruff format --check . && ruff check . && pyright . && python -m pytest .
+```
 
 ### Publishing or refreshing the base image
 
@@ -141,17 +160,24 @@ behaviour are documented there.
 
 ### Granting a consumer account access
 
-1. Apply this root first. A consumer that applies first reads an empty remote
-   state and drops the statements from its role, which fails closed: its builds
-   keep working against the public registries until the role is reapplied.
-2. In the consumer's own root, read this workspace's remote state and feed
-   `codeartifact_consumer_policy_statements` into the `github-actions-role`
-   module's `policy_statements`. Do not reconstruct the statements by hand.
-3. Confirm `sts:GetServiceBearerToken` is in the consumer's identity policy. It
-   is in the rendered statements, pinned with an `sts:AWSServiceName` condition.
+1. Add the account id to `local.consumer_account_ids` in `terraform/locals.tf` and
+   apply this root. That list feeds the CodeArtifact domain and repository policies
+   and the ECR repository policy.
+2. In the consumer's own root, set `codeartifact_read = {}` on the
+   `github-actions-role` module. It grants read access to this domain and its five
+   repositories. A role not built with that module can attach the statements in this
+   root's `codeartifact_consumer_policy_statements` output. Base image pulls need ECR
+   grants too; the `consumer_policy_json` output has the full policy.
+3. Confirm `sts:GetServiceBearerToken` is in the consumer's identity policy. Both
+   routes include it, pinned with an `sts:AWSServiceName` condition.
 4. In a workflow, the job exchanges its GitHub OIDC token for its own account's
    role, and that role fetches a CodeArtifact token scoped to the job:
    `aws codeartifact login --tool pip --domain webbpulse --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" --repository shared`.
+
+CI that only reads packages does not need a product role. `github-ci-codeartifact-read`
+trusts pull request runs and pushes to `staging` and `main` in every repository of the
+organization, plus `v*` tags in the repositories listed in `terraform/iam_ci_reader.tf`.
+Platform sets its ARN as the `CODEARTIFACT_READ_ROLE_ARN` Actions variable.
 
 ### Letting Dependabot read CodeArtifact
 
@@ -222,12 +248,13 @@ and public lockfile entries keep their `registry.npmjs.org` `resolved` URLs.
 | CodeArtifact domain | `webbpulse` |
 | CodeArtifact repositories | `pypi-store`, `npm-store`, `python`, `npm`, `shared` |
 | ECR repository | `webbpulse/python-lambda-base`, `IMMUTABLE` tags |
-| Consumer accounts | `036807648992`, `621554169154`, `734702670403`, `748861776298`, `870550636948`, `897427573432`, `212598081999`, `147741822161`, `167557610890`, `832896310536` |
-| Role name prefix | `artifacts-shared-` |
+| Consumer accounts | `local.consumer_account_ids` in `terraform/locals.tf` |
+| Role name prefix | `artifacts-shared-`, except the CI reader role |
 | Publisher roles | `artifacts-shared-python-publisher`, `artifacts-shared-npm-publisher`, `artifacts-shared-base-image-publisher`, each `arn:aws:iam::432410731887:role/<name>` |
-| Dependabot reader role | `artifacts-shared-dependabot-reader`, trusted by Standupless (`1375434030`), CarModPicker (`1034793334`) and WebbPulse-Portfolio (`1029410045`) |
+| Dependabot reader role | `artifacts-shared-dependabot-reader`, trusted by the repositories in `local.dependabot_reader_repositories` |
+| CI reader role | `github-ci-codeartifact-read` |
 | GitHub organization id | `185014056` |
-| Shared modules | `terraform.webbpulse.com/WebbPulse/platform-modules/aws//modules/<name>`, `~> 2.0` |
+| Shared modules | `terraform.webbpulse.com/WebbPulse/platform-modules/aws//modules/<name>`, pinned to an exact version |
 
 GitHub Actions variables and secrets read by the workflows:
 
@@ -299,11 +326,9 @@ so, which keeps them out of forked pull request runs.
   build, so bumping a shared package never requires a base rebuild. It has no
   `ENTRYPOINT` and no `CMD`; every application image sets its own.
 - **There is no builder image and no builder stage**, although the product builder
-  stages are byte identical. A second pinned image defeats `base-image-cache`,
-  which resolves one `ARG BASE_IMAGE=` only; `ONBUILD` runs before the child copies
-  its lockfile in; and `ARG DEPENDENCY_RESOLUTION` has to stay next to the
-  CodeArtifact `RUN` in the product, because the stamp is per build and per
-  environment. `images/python-lambda-base/README.md` has the full reasoning.
+  stages are nearly identical. A second pinned image defeats `base-image-cache`,
+  which resolves one `ARG BASE_IMAGE=` only, and `ONBUILD` runs before the child
+  copies its lockfile in. `images/python-lambda-base/README.md` has the reasoning.
 - **`AWS_LWA_PORT` and `PORT` are both set to `8080`.** The adapter reads the
   first and most frameworks read the second; an application binding one while the
   adapter polls the other hangs on every invoke instead of failing loudly.
@@ -321,6 +346,8 @@ so, which keeps them out of forked pull request runs.
 ```
 .
 ├── .github/workflows/
+│   ├── ci.yml                   the checks above
+│   ├── code-scanning.yml        code scanning
 │   └── python-lambda-base.yml   builds and pushes the shared base image
 ├── images/
 │   └── python-lambda-base/
@@ -329,13 +356,22 @@ so, which keeps them out of forked pull request runs.
 └── terraform/
     ├── versions.tf        required_version and providers; the runner writes the backend
     ├── providers.tf       the aws provider and its default tags, and awscc
-    ├── variables.tf       aws_region and environment
-    ├── locals.tf          the prefix, common tags, the publisher policy statements, and the Dependabot repositories
+    ├── variables.tf       region, environment, and the release doorbell's repositories and App
+    ├── locals.tf          the prefix, common tags, consumer accounts, publisher policies and Dependabot repositories
     ├── data.tf            caller identity and region
     ├── codeartifact.tf    the domain, its five repositories, and the first-party package groups
     ├── ecr.tf             the base image repository and its policy
     ├── iam_publishers.tf  the three GitHub OIDC publisher roles
     ├── iam_dependabot.tf  the read-only CodeArtifact role Dependabot assumes through OIDC
+    ├── iam_ci_reader.tf   the read-only CodeArtifact role CI assumes through OIDC
+    ├── release_doorbell.tf  the receiver, dispatcher, queue, table, key and alarms
+    ├── release_doorbell/  the two Lambda handlers and their tests
+    ├── alerts.tf          the alert topic and its email subscriptions
+    ├── lambda_quota.tf    the account's Lambda concurrency quota
     ├── management.tf      the resource group, anomaly detection and budgets
     └── outputs.tf         ARNs, ids, and the rendered consumer policy
 ```
+
+## License
+
+[PolyForm Strict License 1.0.0](LICENSE).
