@@ -125,18 +125,6 @@ locals {
       id           = "1431798864"
       sub_prefixes = ["repo:WebbPulse@185014056/WebbPulse-Site@1431798864"]
     }
-    "Flagvane" = {
-      id       = "1489550319"
-      subjects = ["repo:WebbPulse@185014056/Flagvane@1489550319:ref:refs/heads/staging"]
-    }
-    "Watchlamp" = {
-      id       = "1489550415"
-      subjects = ["repo:WebbPulse@185014056/Watchlamp@1489550415:ref:refs/heads/staging"]
-    }
-    "Waxtrail" = {
-      id       = "1489611435"
-      subjects = ["repo:WebbPulse@185014056/Waxtrail@1489611435:ref:refs/heads/staging"]
-    }
     "Spanwake" = {
       id       = "1489611338"
       subjects = ["repo:WebbPulse@185014056/Spanwake@1489611338:ref:refs/heads/staging"]
