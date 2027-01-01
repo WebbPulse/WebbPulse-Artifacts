@@ -1,5 +1,5 @@
 boto3
-cryptography==50.0.2
+cryptography==51.0.1
 pyjwt==2.15.1
 pyright
 pytest

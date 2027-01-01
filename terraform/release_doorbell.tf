@@ -32,8 +32,8 @@ locals {
   release_doorbell_dispatcher_timeout = 60
 
   release_doorbell_layer_arn     = "arn:aws:lambda:us-west-2:017000801446:layer:AWSLambdaPowertoolsPythonV3-python313-arm64"
-  release_doorbell_layer_version = 40
-  release_doorbell_layer_sha256  = "+baXxt/mnylPkYtDJB4Z66zHXnhc5/Cns7jNhncpU1E="
+  release_doorbell_layer_version = 47
+  release_doorbell_layer_sha256  = "e4zkpq07PvbJYg1a7CA2oD0a+RjSEVdxeDYUlPdtn/8="
 
   release_doorbell_metric_namespace = "ReleaseDoorbell"
   release_doorbell_held_metric      = "ReleaseNeedsAttention"
