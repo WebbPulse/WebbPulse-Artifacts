@@ -134,9 +134,10 @@ ruff format --check . && ruff check . && pyright . && python -m pytest .
 `images/python-lambda-base/**`, and on `workflow_dispatch`.
 
 1. Edit `images/python-lambda-base/Dockerfile`. To bump the runtime or adapter
-   pin, read the current digest of the tag from the public ECR registry and
-   replace the one in the Dockerfile. Take the digest on the **index**, never on
-   a per-platform manifest, or the build stops being multi-architecture.
+   pin, read the current digest of the tag from its registry (Docker Hub for
+   Python, public ECR for the adapter) and replace the one in the Dockerfile.
+   Take the digest on the **index**, never on a per-platform manifest, or the
+   build stops being multi-architecture.
 2. Open a pull request, merge to `main`. The workflow runs in the `publish`
    environment, assumes `artifacts-shared-base-image-publisher` through GitHub
    OIDC and pushes.
