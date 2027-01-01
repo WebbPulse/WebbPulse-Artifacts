@@ -192,9 +192,10 @@ account with session name `dependabot-update`, then calls
 the role lives in the domain owner's account, so no consumer account is involved.
 
 To add a repository, add it to `dependabot_reader_repositories` in `locals.tf`
-with its repository id and its `sub_claim_prefix`
-(`gh api repos/WebbPulse/<repo>/actions/oidc/customization/sub`), apply this
-root, then add the entries below to the repository's `.github/dependabot.yml`:
+with its repository id and, under `subjects`, the exact subject its update jobs
+carry: `<sub_claim_prefix>:ref:refs/heads/<target-branch>`, with the prefix from
+`gh api repos/WebbPulse/<repo>/actions/oidc/customization/sub`. Apply this root,
+then add the entries below to the repository's `.github/dependabot.yml`:
 
 ```yaml
 registries:
@@ -283,15 +284,16 @@ so, which keeps them out of forked pull request runs.
   `repo:WebbPulse/<repo>:...`. All three publisher roles here use the immutable
   form. Read the repository's `sub_claim_prefix` before writing any trust policy
   against it.
-- **The Dependabot role pins `repository_id` and `repository_owner_id`, and
-  wildcards only the end of `sub`.** GitHub does not document the subject a
-  Dependabot update job carries; the job runs as the dynamic workflow
-  `dynamic/dependabot/dependabot-updates` on the `target-branch`, with actor
-  `dependabot[bot]`. IAM refuses a GitHub trust policy without a `sub`
-  condition, so the role matches `<sub_claim_prefix>:*` and lets the immutable
-  id claims carry the real check. Every trusted repository issues the
-  immutable prefix; each records its own as a list, so a repository can be
-  moved between prefixes with both trusted for the cut. A refused assume shows up in this account's CloudTrail as
+- **The Dependabot role pins `repository_id`, `repository_owner_id` and `sub`.**
+  GitHub does not document the subject a Dependabot update job carries; the job
+  runs as the dynamic workflow `dynamic/dependabot/dependabot-updates` with actor
+  `dependabot[bot]`, and CloudTrail shows its subject as
+  `<sub_claim_prefix>:ref:refs/heads/<branch>`. Entries with `subjects` trust
+  exactly those values, which refuses pull request and environment tokens. They
+  do not single out Dependabot: another job on the same branch without an
+  environment carries the same subject. Entries with `sub_prefixes` are older and
+  trust `<sub_claim_prefix>:*`, any subject the repository issues. A refused
+  assume shows up in this account's CloudTrail, in us-east-1, as
   `AssumeRoleWithWebIdentity`, with the token's subject in `userIdentity`.
 - **The publisher roles are scoped to the `publish` GitHub Environment**, so a
   workflow not bound to that environment cannot assume the role however its other

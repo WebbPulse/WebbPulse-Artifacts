@@ -126,20 +126,24 @@ locals {
       sub_prefixes = ["repo:WebbPulse@185014056/WebbPulse-Site@1431798864"]
     }
     "Flagvane" = {
-      id           = "1489550319"
-      sub_prefixes = ["repo:WebbPulse@185014056/Flagvane@1489550319"]
+      id       = "1489550319"
+      subjects = ["repo:WebbPulse@185014056/Flagvane@1489550319:ref:refs/heads/staging"]
     }
     "Watchlamp" = {
-      id           = "1489550415"
-      sub_prefixes = ["repo:WebbPulse@185014056/Watchlamp@1489550415"]
+      id       = "1489550415"
+      subjects = ["repo:WebbPulse@185014056/Watchlamp@1489550415:ref:refs/heads/staging"]
     }
     "Waxtrail" = {
-      id           = "1489611435"
-      sub_prefixes = ["repo:WebbPulse@185014056/Waxtrail@1489611435"]
+      id       = "1489611435"
+      subjects = ["repo:WebbPulse@185014056/Waxtrail@1489611435:ref:refs/heads/staging"]
     }
     "Spanwake" = {
-      id           = "1489611338"
-      sub_prefixes = ["repo:WebbPulse@185014056/Spanwake@1489611338"]
+      id       = "1489611338"
+      subjects = ["repo:WebbPulse@185014056/Spanwake@1489611338:ref:refs/heads/staging"]
+    }
+    "WebbPulse-Terraform" = {
+      id       = "1375403660"
+      subjects = ["repo:WebbPulse@185014056/WebbPulse-Terraform@1375403660:ref:refs/heads/staging"]
     }
   }
 
